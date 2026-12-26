@@ -61,7 +61,8 @@ opt-level = 3
 #lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
+# Allow catch_unwind at FFI boundaries in release/cdylib builds.
+panic = "unwind"
 
 [profile.release.build-override]
 opt-level = 3
