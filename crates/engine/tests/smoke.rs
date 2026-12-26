@@ -1820,6 +1820,50 @@ async fn test_backup_and_restore() {
     }
 }
 
+#[tokio::test]
+async fn test_restore_failure_preserves_live_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let mut db = PotatoDB::new(data_dir.to_string_lossy().to_string(), None)
+        .await
+        .unwrap();
+    db.execute("CREATE TABLE keep_me (id INT);").await.unwrap();
+    db.execute("INSERT INTO keep_me VALUES (42);")
+        .await
+        .unwrap();
+    db.execute("FLUSH;").await.unwrap();
+
+    let missing = tmp.path().join("does_not_exist.tar.gz");
+    assert!(
+        db.restore(missing.to_string_lossy().as_ref())
+            .await
+            .is_err(),
+        "missing archive should fail"
+    );
+
+    let corrupt = tmp.path().join("corrupt.tar.gz");
+    std::fs::write(&corrupt, b"not a valid gzip archive").unwrap();
+    assert!(
+        db.restore(corrupt.to_string_lossy().as_ref())
+            .await
+            .is_err(),
+        "corrupt archive should fail"
+    );
+
+    match db.execute("SELECT id FROM keep_me;").await.unwrap() {
+        QueryResult::Records(batches) => {
+            let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(
+                total, 1,
+                "live database should remain intact after failed restore"
+            );
+        }
+        _ => panic!("expected records"),
+    }
+}
+
 // ── execute_readonly tests ────────────────────────────────────
 
 #[tokio::test]

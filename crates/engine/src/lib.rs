@@ -2971,25 +2971,70 @@ impl PotatoDB {
             );
         }
 
-        let current_table_names: Vec<String> = self.catalog.tables.keys().cloned().collect();
-        for name in &current_table_names {
-            let _ = self.ctx.deregister_table(name);
+        let archive = std::path::Path::new(archive_path);
+        if !archive.is_file() {
+            return Err(format!("Backup archive not found: {archive_path}").into());
         }
 
         let data_dir = PathBuf::from(&self.data_url);
-        if data_dir.exists() {
-            std::fs::remove_dir_all(&data_dir)?;
-        }
-        std::fs::create_dir_all(&data_dir)?;
+        let resolved_dir = if data_dir.file_name().is_some() {
+            data_dir
+        } else {
+            std::fs::canonicalize(&data_dir)?
+        };
+        let dir_name = resolved_dir
+            .file_name()
+            .ok_or_else(|| format!("Invalid data directory path: {}", self.data_url))?;
+        let staging =
+            resolved_dir.with_file_name(format!("{}.restore_tmp", dir_name.to_string_lossy()));
+        let backup_old =
+            resolved_dir.with_file_name(format!("{}.restore_old", dir_name.to_string_lossy()));
 
-        let status = Command::new("tar")
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)?;
+        }
+        std::fs::create_dir_all(&staging)?;
+
+        let status = match Command::new("tar")
             .arg("-xzf")
             .arg(archive_path)
             .arg("-C")
-            .arg(&self.data_url)
-            .status()?;
+            .arg(&staging)
+            .status()
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e.into());
+            }
+        };
         if !status.success() {
+            let _ = std::fs::remove_dir_all(&staging);
             return Err("Restore command failed".into());
+        }
+
+        if backup_old.exists() {
+            std::fs::remove_dir_all(&backup_old)?;
+        }
+        let had_existing = resolved_dir.exists();
+        if had_existing && let Err(e) = std::fs::rename(&resolved_dir, &backup_old) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&staging, &resolved_dir) {
+            if had_existing {
+                let _ = std::fs::rename(&backup_old, &resolved_dir);
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
+        if had_existing {
+            let _ = std::fs::remove_dir_all(&backup_old);
+        }
+
+        let current_table_names: Vec<String> = self.catalog.tables.keys().cloned().collect();
+        for name in &current_table_names {
+            let _ = self.ctx.deregister_table(name);
         }
 
         self.catalog = Catalog::load(self.store.clone(), ObjPath::from("catalog.json")).await?;
