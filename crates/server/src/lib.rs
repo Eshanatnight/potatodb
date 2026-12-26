@@ -541,19 +541,19 @@ pub async fn start_server(data_url: &str, bind_addr: &str) -> Result<(), Error> 
 
     let listener = TcpListener::bind(bind_addr).await?;
     if tls_acceptor.is_some() {
-        eprintln!("PotatoDB server listening on {bind_addr} with TLS");
+        tracing::info!(%bind_addr, "PotatoDB server listening with TLS");
     } else {
-        eprintln!("PotatoDB server listening on {bind_addr}");
+        tracing::info!(%bind_addr, "PotatoDB server listening");
     }
 
     loop {
         let (socket, addr) = listener.accept().await?;
-        eprintln!("New connection from {addr}");
+        tracing::info!(%addr, "New connection");
         let f = factory.clone();
         let tls = tls_acceptor.clone();
         tokio::spawn(async move {
             if let Err(err) = pgwire::tokio::process_socket(socket, tls, f).await {
-                eprintln!("Connection error from {addr}: {err}");
+                tracing::error!(%addr, error = %err, "Connection error");
             }
         });
     }

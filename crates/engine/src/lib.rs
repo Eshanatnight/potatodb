@@ -3170,10 +3170,10 @@ impl PotatoDB {
                 if let Some(meta) = self.catalog.tables.get(&table_name)
                     && !meta.partition_columns.is_empty()
                 {
-                    eprintln!(
-                        "potatodb: query touches partitioned table '{}' (partition cols: {:?}). \
-                             Partition pruning not yet implemented.",
-                        table_name, meta.partition_columns
+                    tracing::warn!(
+                        table = %table_name,
+                        partition_cols = ?meta.partition_columns,
+                        "query touches partitioned table; partition pruning not yet implemented"
                     );
                 }
             }
