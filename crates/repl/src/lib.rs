@@ -1,4 +1,3 @@
-#![allow(clippy::too_many_lines, clippy::option_if_let_else)]
 //! Line-mode interactive SQL REPL.
 //!
 //! Provides readline editing, persistent history, multi-line input

@@ -1,10 +1,3 @@
-#![allow(
-    clippy::too_many_lines,
-    clippy::option_if_let_else,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::option_option
-)]
 //! Core database engine that wraps a `DataFusion` [`SessionContext`].
 //!
 //! The engine intercepts DDL statements (`CREATE TABLE`, `DROP TABLE`,

@@ -1,11 +1,3 @@
-#![allow(
-    non_camel_case_types,
-    clippy::items_after_statements,
-    clippy::manual_let_else,
-    clippy::option_if_let_else,
-    clippy::cast_possible_wrap,
-    clippy::cast_possible_truncation
-)]
 //! C / C++ FFI bindings for the `PotatoDB` engine.
 //!
 //! Exposes an opaque `potato_db` handle and `potato_result` handle that
@@ -26,6 +18,7 @@ use tokio::runtime::Runtime;
 use potatodb_engine::{ErrorPolicy, PotatoDB, QueryResult, QueryResultStream, S3Config};
 
 /// Opaque database handle visible to C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_db {
     db: PotatoDB,
     rt: Runtime,
@@ -35,12 +28,14 @@ pub struct potato_db {
 /// Tag indicating what kind of result a query produced.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub enum potato_result_kind {
     POTATO_RESULT_RECORDS = 0,
     POTATO_RESULT_MESSAGE = 1,
 }
 
 /// Opaque query-result handle visible to C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_result {
     kind: potato_result_kind,
     batches: Vec<RecordBatch>,
@@ -52,6 +47,7 @@ pub struct potato_result {
 
 /// Column type tag exposed to C callers.
 #[repr(C)]
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub enum potato_column_type {
     POTATO_TYPE_NULL = 0,
     POTATO_TYPE_BOOL = 1,
@@ -72,17 +68,20 @@ pub enum potato_column_type {
 }
 
 /// Opaque string-list handle for C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_string_list {
     items: Vec<CString>,
 }
 
 /// Opaque index-list handle for C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_index_list {
     names: Vec<CString>,
     tables: Vec<CString>,
 }
 
 /// Opaque result-list handle for C (returned by `execute_file`).
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_result_list {
     entries: Vec<ResultListEntry>,
 }
@@ -94,6 +93,7 @@ struct ResultListEntry {
 }
 
 /// Opaque query-log handle for C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_query_log {
     entries: Vec<QueryLogCEntry>,
 }
@@ -110,6 +110,7 @@ struct QueryLogCEntry {
 ///
 /// The `potato_db` that created this stream must remain alive (not closed)
 /// for the entire lifetime of the stream handle.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_stream {
     rt: *const Runtime,
     inner: StreamInner,

@@ -1,9 +1,3 @@
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::option_if_let_else,
-    clippy::branches_sharing_code,
-    clippy::too_many_lines
-)]
 //! Full-screen terminal UI built with ratatui.
 //!
 //! Launched via `cargo run`. Provides a three-panel layout with a table
