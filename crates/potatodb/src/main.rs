@@ -55,12 +55,17 @@ struct Cli {
     http_addr: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+        // SAFETY: Called before constructing the Tokio runtime or spawning any threads.
         unsafe { std::env::set_var("MIMALLOC_PURGE_DELAY", "10") };
     }
 
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cli = Cli::parse();
 
     let data_dir = cli.data_dir.clone();

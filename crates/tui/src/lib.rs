@@ -1084,19 +1084,15 @@ impl App {
                     self.focus = Focus::Query;
                 }
             }
-            MouseEventKind::ScrollUp => {
-                if self.focus == Focus::Results {
-                    let sel = self.table_state.selected().unwrap_or(0).saturating_sub(3);
-                    self.table_state.select(Some(sel));
-                }
+            MouseEventKind::ScrollUp if self.focus == Focus::Results => {
+                let sel = self.table_state.selected().unwrap_or(0).saturating_sub(3);
+                self.table_state.select(Some(sel));
             }
-            MouseEventKind::ScrollDown => {
-                if self.focus == Focus::Results {
-                    let sel = self.table_state.selected().map_or(0, |s| {
-                        (s + 3).min(self.results.rows.len().saturating_sub(1))
-                    });
-                    self.table_state.select(Some(sel));
-                }
+            MouseEventKind::ScrollDown if self.focus == Focus::Results => {
+                let sel = self.table_state.selected().map_or(0, |s| {
+                    (s + 3).min(self.results.rows.len().saturating_sub(1))
+                });
+                self.table_state.select(Some(sel));
             }
             _ => {}
         }
