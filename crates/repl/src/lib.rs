@@ -424,16 +424,16 @@ fn strip_line_comment(line: &str) -> String {
     let mut result = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
 
-    while let Some(&ch) = chars.peek() {
+    while let Some(ch) = chars.next() {
         match ch {
             '\'' => {
-                result.push(chars.next().unwrap());
+                result.push(ch);
                 loop {
                     match chars.next() {
                         Some('\'') => {
                             result.push('\'');
-                            if chars.peek() == Some(&'\'') {
-                                result.push(chars.next().unwrap());
+                            if chars.next_if_eq(&'\'').is_some() {
+                                result.push('\'');
                             } else {
                                 break;
                             }
@@ -444,7 +444,6 @@ fn strip_line_comment(line: &str) -> String {
                 }
             }
             '-' => {
-                chars.next();
                 if chars.peek() == Some(&'-') {
                     // Rest of the line is a comment — discard it.
                     break;
@@ -452,7 +451,7 @@ fn strip_line_comment(line: &str) -> String {
                 result.push('-');
             }
             _ => {
-                result.push(chars.next().unwrap());
+                result.push(ch);
             }
         }
     }
@@ -477,8 +476,8 @@ fn highlight_sql(input: &str) -> String {
                 match chars.next() {
                     Some((_, '\'')) => {
                         out.push('\'');
-                        if chars.peek().map(|&(_, c)| c) == Some('\'') {
-                            out.push(chars.next().unwrap().1);
+                        if chars.next_if(|&(_, c)| c == '\'').is_some() {
+                            out.push('\'');
                         } else {
                             break;
                         }

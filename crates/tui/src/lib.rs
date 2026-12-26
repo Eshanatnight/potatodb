@@ -2127,16 +2127,16 @@ fn strip_sql_comments(sql: &str) -> String {
     let mut result = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
 
-    while let Some(&ch) = chars.peek() {
+    while let Some(ch) = chars.next() {
         match ch {
             '\'' => {
-                result.push(chars.next().unwrap());
+                result.push(ch);
                 loop {
                     match chars.next() {
                         Some('\'') => {
                             result.push('\'');
-                            if chars.peek() == Some(&'\'') {
-                                result.push(chars.next().unwrap());
+                            if chars.next_if_eq(&'\'').is_some() {
+                                result.push('\'');
                             } else {
                                 break;
                             }
@@ -2147,23 +2147,19 @@ fn strip_sql_comments(sql: &str) -> String {
                 }
             }
             '-' => {
-                chars.next();
                 if chars.peek() == Some(&'-') {
                     chars.next();
-                    while let Some(&c) = chars.peek() {
+                    while let Some(c) = chars.next() {
                         if c == '\n' {
                             result.push(' ');
-                            chars.next();
                             break;
                         }
-                        chars.next();
                     }
                 } else {
                     result.push('-');
                 }
             }
             '/' => {
-                chars.next();
                 if chars.peek() == Some(&'*') {
                     chars.next();
                     let mut depth = 1u32;
@@ -2187,7 +2183,7 @@ fn strip_sql_comments(sql: &str) -> String {
                 }
             }
             _ => {
-                result.push(chars.next().unwrap());
+                result.push(ch);
             }
         }
     }
