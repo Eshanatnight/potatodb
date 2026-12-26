@@ -90,7 +90,7 @@ mod sql_helpers;
 
 pub use error::Error;
 
-use checkpoint_policy::should_checkpoint_autocommit;
+use checkpoint_policy::{CheckpointMode, should_checkpoint_autocommit};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -113,6 +113,15 @@ enum ConstraintValidationPhase {
     BeforeInsert,
     /// FOREIGN KEY only (requires child rows to exist on disk).
     AfterInsert,
+}
+
+/// Policy controlling how [`PotatoDB::execute_file`] handles statement errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorPolicy {
+    /// Stop executing the file after the first failing statement.
+    StopOnError,
+    /// Record each error and continue executing subsequent statements.
+    ContinueOnError,
 }
 
 /// The result of executing a SQL statement.
@@ -1272,8 +1281,13 @@ impl PotatoDB {
             wal.commit_no_checkpoint(0)?;
             self.wal_commits_since_checkpoint = self.wal_commits_since_checkpoint.saturating_add(1);
             let elapsed = self.last_wal_checkpoint_at.elapsed();
+            let mode = if force_checkpoint {
+                CheckpointMode::Force
+            } else {
+                CheckpointMode::Auto
+            };
             if should_checkpoint_autocommit(
-                force_checkpoint,
+                mode,
                 self.wal_commits_since_checkpoint,
                 self.wal_checkpoint_every_commits,
                 elapsed,
@@ -2298,7 +2312,7 @@ impl PotatoDB {
     /// order.
     ///
     /// Returns a `Vec` of `(statement, result)` pairs. Execution stops
-    /// at the first error unless `continue_on_error` is set.
+    /// at the first error unless `error_policy` is [`ErrorPolicy::ContinueOnError`].
     ///
     /// # Errors
     ///
@@ -2306,7 +2320,7 @@ impl PotatoDB {
     pub async fn execute_file(
         &mut self,
         path: &str,
-        continue_on_error: bool,
+        error_policy: ErrorPolicy,
     ) -> Result<Vec<(String, Result<QueryResult, BoxError>)>, BoxError> {
         let contents = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read SQL file '{path}': {e}"))?;
@@ -2316,7 +2330,7 @@ impl PotatoDB {
             let result = self.execute(&stmt).await;
             let is_err = result.is_err();
             results.push((stmt, result));
-            if is_err && !continue_on_error {
+            if is_err && error_policy == ErrorPolicy::StopOnError {
                 break;
             }
         }
@@ -2334,7 +2348,7 @@ impl PotatoDB {
     pub async fn execute_file_with_callback<F>(
         &mut self,
         path: &str,
-        continue_on_error: bool,
+        error_policy: ErrorPolicy,
         mut on_result: F,
     ) -> Result<(), BoxError>
     where
@@ -2347,7 +2361,7 @@ impl PotatoDB {
             let result = self.execute(&stmt).await;
             let is_err = result.is_err();
             on_result(&stmt, &result);
-            if is_err && !continue_on_error {
+            if is_err && error_policy == ErrorPolicy::StopOnError {
                 break;
             }
         }

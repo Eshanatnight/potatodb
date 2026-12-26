@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use tokio::runtime::Runtime;
 
-use potatodb_engine::{PotatoDB, QueryResult, QueryResultStream, S3Config};
+use potatodb_engine::{ErrorPolicy, PotatoDB, QueryResult, QueryResultStream, S3Config};
 
 #[pyclass(name = "PotatoDB")]
 struct PyPotatoDB {
@@ -91,8 +91,13 @@ impl PyPotatoDB {
     ) -> PyResult<Py<PyAny>> {
         let rt = Arc::clone(&self.rt);
         let db = self.db_mut()?;
+        let error_policy = if continue_on_error {
+            ErrorPolicy::ContinueOnError
+        } else {
+            ErrorPolicy::StopOnError
+        };
         let entries = rt
-            .block_on(db.execute_file(path, continue_on_error))
+            .block_on(db.execute_file(path, error_policy))
             .map_err(pyerr)?;
 
         let out = PyList::empty(py);

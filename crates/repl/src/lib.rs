@@ -19,7 +19,7 @@ use rustyline::validate::Validator;
 use rustyline::{Context, Helper};
 
 use potatodb_display as display;
-use potatodb_engine::{PotatoDB, QueryResult};
+use potatodb_engine::{ErrorPolicy, PotatoDB, QueryResult};
 
 const ANSI_RESET: &str = "\x1b[0m";
 const ANSI_BOLD_BLUE: &str = "\x1b[1;34m";
@@ -355,7 +355,10 @@ async fn execute_file_and_print(db: &mut PotatoDB, path: &str, timing: bool) {
     println!("Executing: {path}");
     let file_start = Instant::now();
     match db
-        .execute_file_with_callback(path, true, |_stmt, result| match result {
+        .execute_file_with_callback(
+            path,
+            ErrorPolicy::ContinueOnError,
+            |_stmt, result| match result {
             Ok(QueryResult::Records(batches)) => {
                 println!("{}", display::format_batches_truncated(batches));
                 println!("({} row(s))", display::row_count(batches));

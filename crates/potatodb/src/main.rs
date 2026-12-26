@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use mimalloc::MiMalloc;
-use potatodb_engine::{QueryResult, S3Config};
+use potatodb_engine::{ErrorPolicy, QueryResult, S3Config};
 use tokio::sync::RwLock;
 
 use potatodb_tui::ThemeChoice;
@@ -90,21 +90,23 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("Executing: {path}");
             let file_start = Instant::now();
             match db
-                .execute_file_with_callback(path, false, |_stmt, result| match result {
-                    Ok(QueryResult::Records(batches)) => {
-                        println!("{}", potatodb_display::format_batches_truncated(batches));
-                        println!("({} row(s))", potatodb_display::row_count(batches));
-                        println!();
-                    }
-                    Ok(QueryResult::Message(msg)) => {
-                        println!("{msg}");
-                        println!();
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        eprintln!("ERROR: {e}");
-                        eprintln!();
-                        had_error = true;
+                .execute_file_with_callback(path, ErrorPolicy::StopOnError, |_stmt, result| {
+                    match result {
+                        Ok(QueryResult::Records(batches)) => {
+                            println!("{}", potatodb_display::format_batches_truncated(batches));
+                            println!("({} row(s))", potatodb_display::row_count(batches));
+                            println!();
+                        }
+                        Ok(QueryResult::Message(msg)) => {
+                            println!("{msg}");
+                            println!();
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("ERROR: {e}");
+                            eprintln!();
+                            had_error = true;
+                        }
                     }
                 })
                 .await

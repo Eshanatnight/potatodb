@@ -1,13 +1,22 @@
 use std::time::Duration;
 
+/// Whether an autocommit WAL checkpoint should be forced or threshold-based.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointMode {
+    /// Checkpoint only when the commit-count or elapsed-time threshold is met.
+    Auto,
+    /// Checkpoint immediately regardless of thresholds.
+    Force,
+}
+
 pub fn should_checkpoint_autocommit(
-    force_checkpoint: bool,
+    mode: CheckpointMode,
     commits_since_checkpoint: u64,
     checkpoint_every_commits: u64,
     elapsed_since_checkpoint: Duration,
     checkpoint_interval: Duration,
 ) -> bool {
-    if force_checkpoint {
+    if mode == CheckpointMode::Force {
         return true;
     }
     let interval_hit =
@@ -19,13 +28,13 @@ pub fn should_checkpoint_autocommit(
 
 #[cfg(test)]
 mod tests {
-    use super::should_checkpoint_autocommit;
+    use super::{CheckpointMode, should_checkpoint_autocommit};
     use std::time::Duration;
 
     #[test]
     fn force_checkpoint_always_wins() {
         assert!(should_checkpoint_autocommit(
-            true,
+            CheckpointMode::Force,
             0,
             0,
             Duration::from_secs(0),
@@ -36,14 +45,14 @@ mod tests {
     #[test]
     fn commit_threshold_triggers_checkpoint() {
         assert!(should_checkpoint_autocommit(
-            false,
+            CheckpointMode::Auto,
             5,
             5,
             Duration::from_millis(1),
             Duration::from_secs(60)
         ));
         assert!(!should_checkpoint_autocommit(
-            false,
+            CheckpointMode::Auto,
             4,
             5,
             Duration::from_millis(1),
@@ -54,14 +63,14 @@ mod tests {
     #[test]
     fn interval_threshold_triggers_checkpoint() {
         assert!(should_checkpoint_autocommit(
-            false,
+            CheckpointMode::Auto,
             1,
             100,
             Duration::from_secs(10),
             Duration::from_secs(5)
         ));
         assert!(!should_checkpoint_autocommit(
-            false,
+            CheckpointMode::Auto,
             1,
             100,
             Duration::from_secs(4),
