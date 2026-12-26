@@ -25,7 +25,7 @@ pub use arrow_wal::{ArrowWal, ArrowWalConfig, ArrowWalSyncPolicy};
 
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// Entry status tag.
@@ -212,11 +212,6 @@ impl Wal {
     ///
     /// Returns an error if the WAL file cannot be read or contains
     /// invalid entry data.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a payload slice cannot be converted to a fixed-size
-    /// byte array (should not happen with valid WAL data).
     pub fn recover(path: impl AsRef<Path>) -> io::Result<Vec<WalEntry>> {
         let path = path.as_ref();
         if !path.exists() {
@@ -224,6 +219,7 @@ impl Wal {
         }
 
         let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
         let mut entries = Vec::new();
 
@@ -235,7 +231,8 @@ impl Wal {
                 Err(e) => return Err(e),
             }
             let total_len = u32::from_le_bytes(len_buf) as usize;
-            if total_len < 4 + 8 + 1 {
+            let remaining = file_len.saturating_sub(reader.stream_position()?);
+            if total_len < 4 + 8 + 1 || (total_len as u64) > remaining {
                 break; // corrupted entry
             }
 
@@ -259,7 +256,10 @@ impl Wal {
                 break; // corrupted -- stop reading
             }
 
-            let txn_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+            let Ok(txn_bytes) = payload[0..8].try_into() else {
+                break;
+            };
+            let txn_id = u64::from_le_bytes(txn_bytes);
             let status = EntryStatus::try_from(payload[8])?;
             let sql = String::from_utf8_lossy(&payload[9..]).to_string();
 
@@ -565,6 +565,24 @@ mod tests {
         assert!(
             replay.is_empty(),
             "aborted txn should not be replayed even if a commit marker also exists"
+        );
+    }
+
+    #[test]
+    fn test_recover_rejects_length_exceeding_file_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wal_path = tmp.path().join("wal.log");
+
+        // Write a valid-looking header claiming a ~2 GiB record with only 16 bytes following.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&wal_path, bytes).unwrap();
+
+        let replay = Wal::recover(&wal_path).unwrap();
+        assert!(
+            replay.is_empty(),
+            "corrupted oversized length prefix should stop recovery without OOM"
         );
     }
 }

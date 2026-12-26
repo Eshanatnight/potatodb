@@ -394,13 +394,12 @@ impl Catalog {
     /// # Errors
     ///
     /// Returns an error if serialization or the backing store write fails.
-    #[allow(clippy::unused_async)]
-    pub async fn save(&mut self) -> Result<(), BoxError> {
+    pub fn save(&mut self) -> impl Future<Output = Result<(), BoxError>> {
         if self.in_transaction {
-            return Ok(());
+            return std::future::ready(Ok(()));
         }
         self.dirty = true;
-        Ok(())
+        std::future::ready(Ok(()))
     }
 
     /// Writes the catalog to the backing store if any mutations have
