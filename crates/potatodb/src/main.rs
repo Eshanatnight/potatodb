@@ -1,10 +1,8 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser;
 use mimalloc::MiMalloc;
 use potatodb_engine::{ErrorPolicy, QueryResult, S3Config};
-use tokio::sync::RwLock;
 
 use potatodb_tui::ThemeChoice;
 
@@ -130,9 +128,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     if let Some(http_addr) = cli.http_addr {
-        let shared = Arc::new(RwLock::new(db));
         println!("Starting HTTP API on {http_addr}");
-        potatodb_http::start_http(shared, &http_addr).await?;
+        potatodb_http::start_http(db, &http_addr).await?;
         return Ok(());
     }
 
