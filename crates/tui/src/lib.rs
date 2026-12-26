@@ -2052,15 +2052,42 @@ fn draw_completion_popup(frame: &mut Frame, app: &App) {
 
 // ── Main loop ──────────────────────────────────────────────────
 
+/// Error type returned by [`run`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Terminal initialization, drawing, or I/O error.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 /// Starts the full-screen TUI.
 ///
 /// # Errors
 ///
 /// Returns an error if terminal initialization or I/O fails.
-pub async fn run(
-    db: &mut PotatoDB,
-    theme: ThemeChoice,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run(db: &mut PotatoDB, theme: ThemeChoice) -> Result<(), Error> {
     ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture)?;
     let mut terminal = ratatui::init();
     let result = run_app(&mut terminal, db, theme).await;
@@ -2073,7 +2100,7 @@ async fn run_app(
     terminal: &mut DefaultTerminal,
     db: &mut PotatoDB,
     theme_choice: ThemeChoice,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), Error> {
     let mut app = App::new(db.data_url().to_string(), theme_choice);
     app.load_tables(db).await;
 

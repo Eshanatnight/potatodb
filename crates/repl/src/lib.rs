@@ -112,6 +112,46 @@ impl Completer for ReplHelper {
     }
 }
 
+/// Error type returned by [`run`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Readline initialization, input, or history error.
+    Readline(ReadlineError),
+    /// An I/O error occurred.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Readline(err) => write!(f, "{err}"),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Readline(err) => Some(err),
+            Self::Io(err) => Some(err),
+        }
+    }
+}
+
+impl From<ReadlineError> for Error {
+    fn from(err: ReadlineError) -> Self {
+        Self::Readline(err)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 /// Runs the interactive REPL loop until the user quits.
 ///
 /// Input lines are accumulated into a buffer until a line ending with
@@ -121,7 +161,7 @@ impl Completer for ReplHelper {
 /// # Errors
 ///
 /// Returns an error if readline initialization or history I/O fails.
-pub async fn run(db: &mut PotatoDB) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run(db: &mut PotatoDB) -> Result<(), Error> {
     let mut rl = Editor::<ReplHelper, DefaultHistory>::new()?;
     rl.set_helper(Some(ReplHelper {
         words: completion_words(db),

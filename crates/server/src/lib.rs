@@ -87,22 +87,63 @@ impl AuthSource for EnvAuthSource {
     }
 }
 
+/// Error type returned by [`start_server`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// An error from the underlying `PotatoDB` engine.
+    Engine(potatodb_engine::Error),
+    /// A network, filesystem, or TLS configuration I/O error.
+    Io(std::io::Error),
+    /// The connection pool semaphore was closed.
+    PoolClosed(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Engine(err) => write!(f, "{err}"),
+            Self::Io(err) => write!(f, "{err}"),
+            Self::PoolClosed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Engine(err) => Some(err),
+            Self::Io(err) => Some(err),
+            Self::PoolClosed(_) => None,
+        }
+    }
+}
+
+impl From<potatodb_engine::Error> for Error {
+    fn from(err: potatodb_engine::Error) -> Self {
+        Self::Engine(err)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 impl Processor {
-    async fn run_query(
-        &self,
-        query: &str,
-    ) -> Result<QueryResult, Box<dyn std::error::Error + Send + Sync>> {
+    async fn run_query(&self, query: &str) -> Result<QueryResult, Error> {
         let _permit = self
             .max_connections
             .acquire()
             .await
-            .map_err(|e| format!("Connection pool closed: {e}"))?;
+            .map_err(|e| Error::PoolClosed(format!("Connection pool closed: {e}")))?;
         if is_read_only_query(query) {
             let mut db = self.db.write().await;
-            db.execute_readonly(query).await
+            db.execute_readonly(query).await.map_err(Error::from)
         } else {
             let mut db = self.db.write().await;
-            db.execute(query).await
+            db.execute(query).await.map_err(Error::from)
         }
     }
 }
@@ -415,10 +456,7 @@ fn array_value_to_string(array: &dyn Array, row: usize) -> String {
     clippy::significant_drop_tightening,
     clippy::manual_let_else
 )]
-pub async fn start_server(
-    data_url: &str,
-    bind_addr: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn start_server(data_url: &str, bind_addr: &str) -> Result<(), Error> {
     let db = PotatoDB::new(data_url.to_string(), None).await?;
     let shared_db = Arc::new(RwLock::new(db));
     let max_conn = std::env::var("POTATODB_MAX_CONNECTIONS")
