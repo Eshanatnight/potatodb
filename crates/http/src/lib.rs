@@ -224,6 +224,12 @@ async fn run_query(
                 rows,
             })
         }
+        Ok(_) => Json(QueryResponse {
+            kind: "error".to_string(),
+            message: Some("Unsupported query result variant".to_string()),
+            display: None,
+            rows: 0,
+        }),
         Err(err) => Json(QueryResponse {
             kind: "error".to_string(),
             message: Some(err.to_string()),

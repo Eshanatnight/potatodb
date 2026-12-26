@@ -116,6 +116,8 @@ enum ConstraintValidationPhase {
 }
 
 /// The result of executing a SQL statement.
+#[derive(Debug)]
+#[non_exhaustive]
 pub enum QueryResult {
     /// Row data returned by a SELECT or similar query.
     Records(Vec<RecordBatch>),
@@ -124,6 +126,7 @@ pub enum QueryResult {
 }
 
 /// Streaming variant of [`QueryResult`] for large result sets.
+#[non_exhaustive]
 pub enum QueryResultStream {
     /// A streaming sequence of record batches.
     Stream(SendableRecordBatchStream),
@@ -131,7 +134,18 @@ pub enum QueryResultStream {
     Message(String),
 }
 
+impl std::fmt::Debug for QueryResultStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stream(_) => f.debug_tuple("Stream").field(&"<stream>").finish(),
+            Self::Message(msg) => f.debug_tuple("Message").field(msg).finish(),
+        }
+    }
+}
+
 /// Configuration for connecting to an S3-compatible object store.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct S3Config {
     /// Endpoint URL (e.g. `http://localhost:9000` for `MinIO`).
     pub endpoint: Option<String>,
@@ -153,6 +167,7 @@ struct PreparedStatement {
 
 /// In-memory query log entry.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct QueryLogEntry {
     pub sql: String,
     pub duration: Duration,
@@ -161,6 +176,7 @@ pub struct QueryLogEntry {
 
 /// Per-query I/O metrics collected during execution.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct QueryMetrics {
     /// Number of Parquet files opened during the query.
     pub parquet_files_read: usize,

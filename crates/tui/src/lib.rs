@@ -1242,6 +1242,10 @@ impl App {
                 self.set_toast(msg.clone());
                 self.results = QueryResults::from_message(msg);
             }
+            Ok(_) => {
+                self.status = "OK".into();
+                self.elapsed = self.format_timing(db, start.elapsed());
+            }
             Err(e) => {
                 self.results = QueryResults::from_error(&e.to_string());
                 self.status = "Query failed".into();
