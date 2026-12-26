@@ -6,7 +6,7 @@ edition.workspace = true
 
 [dependencies]
 arrow.workspace = true
-crc32fast = "1"
+crc32fast.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
