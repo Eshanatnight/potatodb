@@ -3734,15 +3734,13 @@ impl PotatoDB {
             let mut attnames = Vec::new();
             let mut attnums = Vec::new();
             let mut atttypids = Vec::new();
-            let mut rel_oid: i32 = 1;
-            for meta in self.catalog.tables.values() {
+            for (rel_oid, meta) in (1_i32..).zip(self.catalog.tables.values()) {
                 for (idx, col) in meta.columns.iter().enumerate() {
                     attrelids.push(rel_oid);
                     attnames.push(col.name.clone());
                     attnums.push((idx + 1) as i32);
                     atttypids.push(sql_type_to_pg_oid(&col.data_type));
                 }
-                rel_oid += 1;
             }
             let schema = Arc::new(Schema::new(vec![
                 Field::new("attrelid", DataType::Int32, false),
@@ -7476,7 +7474,7 @@ fn expand_user_defined_functions(
 ) -> Result<String, BoxError> {
     let mut out = sql.to_string();
     let mut defs: Vec<&UdfDef> = udfs.values().collect();
-    defs.sort_by(|a, b| b.name.len().cmp(&a.name.len()));
+    defs.sort_by_key(|a| std::cmp::Reverse(a.name.len()));
     for def in defs {
         out = expand_single_udf_call(&out, def)?;
     }
