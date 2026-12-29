@@ -205,8 +205,7 @@ impl InvertedIndex {
             let matches: HashSet<(String, usize)> = self
                 .postings
                 .get(token)
-                .map(|v| v.iter().cloned().collect())
-                .unwrap_or_default();
+                .map_or_default(|v| v.iter().cloned().collect());
             result = Some(match result {
                 Some(prev) => prev.intersection(&matches).cloned().collect(),
                 None => matches,
@@ -568,11 +567,7 @@ fn build_session_config() -> SessionConfig {
     let parallelism = std::env::var("POTATODB_TARGET_PARTITIONS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(std::num::NonZero::get)
-                .unwrap_or(4)
-        });
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
 
     let batch_size = std::env::var("POTATODB_BATCH_SIZE")
         .ok()
@@ -1029,8 +1024,7 @@ impl PotatoDB {
         self.catalog
             .tables
             .get(table_name)
-            .map(|m| m.columns.iter().map(|c| c.name.clone()).collect())
-            .unwrap_or_default()
+            .map_or_default(|m| m.columns.iter().map(|c| c.name.clone()).collect())
     }
 
     /// Returns `(index_name, table_name)` for all indexes.
@@ -1359,11 +1353,9 @@ impl PotatoDB {
             let target_columns: Vec<String> = if let Some(ref cols) = entry.columns {
                 cols.clone()
             } else {
-                self.catalog
-                    .tables
-                    .get(table_name)
-                    .map(|m| m.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
-                    .unwrap_or_default()
+                self.catalog.tables.get(table_name).map_or_default(|m| {
+                    m.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+                })
             };
             (target_columns, entry.batches.clone())
         };
@@ -1429,8 +1421,7 @@ impl PotatoDB {
             self.catalog
                 .tables
                 .get(table_name)
-                .map(|m| m.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
-                .unwrap_or_default()
+                .map_or_default(|m| m.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
         };
 
         let merges = self
@@ -1754,7 +1745,7 @@ impl PotatoDB {
     }
 
     /// Registers a Parquet-backed [`ListingTable`] with `DataFusion`.
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn register_listing_table(
         &self,
         name: &str,
@@ -1763,9 +1754,7 @@ impl PotatoDB {
         partition_columns: &[String],
     ) -> Result<(), BoxError> {
         let table_url = ListingTableUrl::parse(table_url_str)?;
-        let parallelism = std::thread::available_parallelism()
-            .map(std::num::NonZero::get)
-            .unwrap_or(4);
+        let parallelism = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
 
         let mut listing_options = ListingOptions::new(Arc::new(ParquetFormat::new()))
             .with_file_extension(".parquet")
@@ -1834,7 +1823,7 @@ impl PotatoDB {
         Ok(())
     }
 
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn apply_retention_policy(&self, table_name: &str) -> Result<usize, BoxError> {
         let Some(meta) = self.catalog.tables.get(table_name) else {
             return Ok(0);
@@ -2166,8 +2155,7 @@ impl PotatoDB {
         let rewrite_backups = self
             .active_txn
             .as_ref()
-            .map(|txn| txn.rewrite_backups.clone())
-            .unwrap_or_default();
+            .map_or_default(|txn| txn.rewrite_backups.clone());
 
         let txn = self
             .active_txn
@@ -2696,8 +2684,7 @@ impl PotatoDB {
             } => {
                 let name = names
                     .first()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default();
+                    .map_or_default(std::string::ToString::to_string);
                 self.handle_drop_table(&name, *if_exists).await
             }
             Statement::Drop {
@@ -2708,8 +2695,7 @@ impl PotatoDB {
             } => {
                 let name = names
                     .first()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default();
+                    .map_or_default(std::string::ToString::to_string);
                 self.handle_drop_index(&name, *if_exists).await
             }
             Statement::Drop {
@@ -2720,8 +2706,7 @@ impl PotatoDB {
             } => {
                 let name = names
                     .first()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default();
+                    .map_or_default(std::string::ToString::to_string);
                 self.handle_drop_view(&name, *if_exists).await
             }
             Statement::Drop {
@@ -2732,8 +2717,7 @@ impl PotatoDB {
             } => {
                 let name = names
                     .first()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default();
+                    .map_or_default(std::string::ToString::to_string);
                 self.handle_drop_sequence(&name, *if_exists).await
             }
             Statement::Delete(delete) => self.handle_delete(sql, delete).await,
@@ -2784,8 +2768,7 @@ impl PotatoDB {
             } => {
                 let stmt_name = name
                     .as_ref()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default();
+                    .map_or_default(std::string::ToString::to_string);
                 self.handle_execute_prepared(&stmt_name, parameters).await
             }
             Statement::Copy { .. } => {
@@ -2939,7 +2922,7 @@ impl PotatoDB {
     /// # Errors
     ///
     /// Returns an error if backup is attempted on S3 / in-memory or the tar command fails.
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn backup(&self, archive_path: &str) -> Result<(), BoxError> {
         if !self.is_local_disk() {
             return Err(
@@ -2971,25 +2954,70 @@ impl PotatoDB {
             );
         }
 
-        let current_table_names: Vec<String> = self.catalog.tables.keys().cloned().collect();
-        for name in &current_table_names {
-            let _ = self.ctx.deregister_table(name);
+        let archive = std::path::Path::new(archive_path);
+        if !archive.is_file() {
+            return Err(format!("Backup archive not found: {archive_path}").into());
         }
 
         let data_dir = PathBuf::from(&self.data_url);
-        if data_dir.exists() {
-            std::fs::remove_dir_all(&data_dir)?;
-        }
-        std::fs::create_dir_all(&data_dir)?;
+        let resolved_dir = if data_dir.file_name().is_some() {
+            data_dir
+        } else {
+            std::fs::canonicalize(&data_dir)?
+        };
+        let dir_name = resolved_dir
+            .file_name()
+            .ok_or_else(|| format!("Invalid data directory path: {}", self.data_url))?;
+        let staging =
+            resolved_dir.with_file_name(format!("{}.restore_tmp", dir_name.to_string_lossy()));
+        let backup_old =
+            resolved_dir.with_file_name(format!("{}.restore_old", dir_name.to_string_lossy()));
 
-        let status = Command::new("tar")
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)?;
+        }
+        std::fs::create_dir_all(&staging)?;
+
+        let status = match Command::new("tar")
             .arg("-xzf")
             .arg(archive_path)
             .arg("-C")
-            .arg(&self.data_url)
-            .status()?;
+            .arg(&staging)
+            .status()
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e.into());
+            }
+        };
         if !status.success() {
+            let _ = std::fs::remove_dir_all(&staging);
             return Err("Restore command failed".into());
+        }
+
+        if backup_old.exists() {
+            std::fs::remove_dir_all(&backup_old)?;
+        }
+        let had_existing = resolved_dir.exists();
+        if had_existing && let Err(e) = std::fs::rename(&resolved_dir, &backup_old) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&staging, &resolved_dir) {
+            if had_existing {
+                let _ = std::fs::rename(&backup_old, &resolved_dir);
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
+        if had_existing {
+            let _ = std::fs::remove_dir_all(&backup_old);
+        }
+
+        let current_table_names: Vec<String> = self.catalog.tables.keys().cloned().collect();
+        for name in &current_table_names {
+            let _ = self.ctx.deregister_table(name);
         }
 
         self.catalog = Catalog::load(self.store.clone(), ObjPath::from("catalog.json")).await?;
@@ -3720,16 +3748,14 @@ impl PotatoDB {
             return Err("CREATE USER requires a name".into());
         }
         let name = tokens[2].trim_matches('"').to_string();
-        let password = find_ci(sql, "PASSWORD")
-            .map(|idx| {
-                sql[idx + "PASSWORD".len()..]
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"')
-                    .trim_end_matches(';')
-                    .to_string()
-            })
-            .unwrap_or_default();
+        let password = find_ci(sql, "PASSWORD").map_or_default(|idx| {
+            sql[idx + "PASSWORD".len()..]
+                .trim()
+                .trim_matches('\'')
+                .trim_matches('"')
+                .trim_end_matches(';')
+                .to_string()
+        });
         self.catalog.users.insert(
             name.clone(),
             potatodb_catalog::UserDef {
@@ -3998,28 +4024,24 @@ impl PotatoDB {
 
         self.wal_append_pending(&create.to_string())?;
 
-        let partition_columns: Vec<String> = create
-            .partition_by
-            .as_ref()
-            .map(|pb| {
-                let s = pb.to_string();
-                let inner = if let (Some(open), Some(close)) = (s.find('('), s.rfind(')')) {
-                    if close > open {
-                        &s[open + 1..close]
-                    } else {
-                        s.as_str()
-                    }
+        let partition_columns: Vec<String> = create.partition_by.as_ref().map_or_default(|pb| {
+            let s = pb.to_string();
+            let inner = if let (Some(open), Some(close)) = (s.find('('), s.rfind(')')) {
+                if close > open {
+                    &s[open + 1..close]
                 } else {
                     s.as_str()
-                };
-                inner
-                    .trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace())
-                    .split(',')
-                    .map(|p| p.trim().trim_matches('"').to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+                }
+            } else {
+                s.as_str()
+            };
+            inner
+                .trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace())
+                .split(',')
+                .map(|p| p.trim().trim_matches('"').to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        });
 
         if let Some(ref query) = create.query {
             return self
@@ -4760,8 +4782,7 @@ impl PotatoDB {
                         sqlparser::ast::AssignmentTarget::ColumnName(name) => name.to_string(),
                         sqlparser::ast::AssignmentTarget::Tuple(names) => names
                             .last()
-                            .map(std::string::ToString::to_string)
-                            .unwrap_or_default(),
+                            .map_or_default(std::string::ToString::to_string),
                     };
                     t.trim_matches('"') == target_name
                 }) {
@@ -4891,8 +4912,7 @@ impl PotatoDB {
                 let predicate_str = clause
                     .predicate
                     .as_ref()
-                    .map(|p| format!(" AND ({})", rewrite(&p.to_string())))
-                    .unwrap_or_default();
+                    .map_or_default(|p| format!(" AND ({})", rewrite(&p.to_string())));
 
                 match (&clause.clause_kind, &clause.action) {
                     (MergeClauseKind::Matched, MergeAction::Update { assignments }) => {
@@ -5137,10 +5157,7 @@ impl PotatoDB {
                     if_exists: col_if_exists,
                     ..
                 } => {
-                    let col_name = column_names
-                        .first()
-                        .map(|c| c.value.clone())
-                        .unwrap_or_default();
+                    let col_name = column_names.first().map_or_default(|c| c.value.clone());
                     let meta = self.catalog.tables.get_mut(table_name).unwrap();
                     if !meta.columns.iter().any(|c| c.name == col_name) {
                         if *col_if_exists {
@@ -5483,10 +5500,9 @@ impl PotatoDB {
                                         let s = target_columns
                                             .iter()
                                             .position(|c| c == col_name)
-                                            .map(|i| {
+                                            .map_or_default(|i| {
                                                 array_value_to_string(batch.column(i).as_ref(), row)
-                                            })
-                                            .unwrap_or_default();
+                                            });
                                         text_parts.push(s);
                                     }
                                     let text = text_parts.join(" ");
@@ -5740,8 +5756,7 @@ impl PotatoDB {
                                 }
                                 sqlparser::ast::AssignmentTarget::Tuple(names) => names
                                     .last()
-                                    .map(std::string::ToString::to_string)
-                                    .unwrap_or_default(),
+                                    .map_or_default(std::string::ToString::to_string),
                             }
                             .trim_matches('"')
                             .to_string();
@@ -6542,8 +6557,7 @@ impl PotatoDB {
                         "__potato_check_tmp_{}",
                         SystemTime::now()
                             .duration_since(SystemTime::UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0)
+                            .map_or(0, |d| d.as_nanos())
                     );
                     let mem = MemTable::try_new(schema.clone(), vec![all_batches])?;
                     self.ctx.register_table(&tmp_name, Arc::new(mem))?;

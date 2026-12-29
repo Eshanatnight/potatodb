@@ -345,16 +345,13 @@ struct QueryResults {
 impl QueryResults {
     fn from_batches(batches: &[RecordBatch]) -> Self {
         if batches.is_empty() || batches.iter().all(|b| b.num_rows() == 0) {
-            let headers: Vec<String> = batches
-                .first()
-                .map(|b| {
-                    b.schema()
-                        .fields()
-                        .iter()
-                        .map(|f| f.name().clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let headers: Vec<String> = batches.first().map_or_default(|b| {
+                b.schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect()
+            });
             let widths: Vec<u16> = headers.iter().map(|h| h.len() as u16).collect();
             return Self {
                 headers,
@@ -516,13 +513,12 @@ impl App {
         let history = history_file
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|contents| {
+            .map_or_default(|contents| {
                 contents
                     .lines()
                     .map(|l| l.replace("\\n", "\n"))
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            });
 
         Self {
             focus: Focus::Query,
