@@ -335,9 +335,7 @@ pub unsafe extern "C" fn potato_data_url(db: *const potato_db) -> *mut c_char {
         return ptr::null_mut();
     }
     let url = (*db).db.data_url();
-    CString::new(url)
-        .map(CString::into_raw)
-        .unwrap_or(ptr::null_mut())
+    CString::new(url).map_or(ptr::null_mut(), CString::into_raw)
 }
 
 /// Returns a list of all table names in the database.
@@ -1656,21 +1654,15 @@ pub unsafe extern "C" fn potato_result_get_string(
 
     // Fast path for native string arrays.
     if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
-        return CString::new(a.value(local_row))
-            .map(CString::into_raw)
-            .unwrap_or(ptr::null_mut());
+        return CString::new(a.value(local_row)).map_or(ptr::null_mut(), CString::into_raw);
     }
     if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() {
-        return CString::new(a.value(local_row))
-            .map(CString::into_raw)
-            .unwrap_or(ptr::null_mut());
+        return CString::new(a.value(local_row)).map_or(ptr::null_mut(), CString::into_raw);
     }
 
     // Generic path: use Arrow display formatting for any other type.
     match arrow_value_to_string(arr.as_ref(), local_row) {
-        Some(s) => CString::new(s)
-            .map(CString::into_raw)
-            .unwrap_or(ptr::null_mut()),
+        Some(s) => CString::new(s).map_or(ptr::null_mut(), CString::into_raw),
         None => ptr::null_mut(),
     }
 }

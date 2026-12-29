@@ -196,7 +196,7 @@ impl ArrowWal {
 
         let mut table_dirs: Vec<_> = fs::read_dir(dir)?
             .filter_map(Result::ok)
-            .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
             .collect();
         table_dirs.sort_by_key(std::fs::DirEntry::file_name);
 
