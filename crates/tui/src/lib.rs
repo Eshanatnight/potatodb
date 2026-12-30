@@ -2149,7 +2149,7 @@ fn strip_sql_comments(sql: &str) -> String {
             '-' => {
                 if chars.peek() == Some(&'-') {
                     chars.next();
-                    while let Some(c) = chars.next() {
+                    for c in chars.by_ref() {
                         if c == '\n' {
                             result.push(' ');
                             break;

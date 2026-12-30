@@ -8150,7 +8150,7 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
                 if chars.peek() == Some(&'-') {
                     // Line comment — skip to end of line.
                     chars.next();
-                    while let Some(c) = chars.next() {
+                    for c in chars.by_ref() {
                         if c == '\n' {
                             current.push(' ');
                             break;
