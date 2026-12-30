@@ -301,7 +301,7 @@ pub unsafe extern "C" fn potato_close(db: *mut potato_db) {
             // SAFETY: Non-NULL handle was allocated by this library and not yet freed.
             unsafe { drop(Box::from_raw(db)) };
         }
-    })
+    });
 }
 
 /// Returns the last error message, or `NULL` if the last operation succeeded.
@@ -545,7 +545,7 @@ pub unsafe extern "C" fn potato_string_list_free(list: *mut potato_string_list) 
             // SAFETY: Non-NULL handle was allocated by this library and not yet freed.
             unsafe { drop(Box::from_raw(list)) };
         }
-    })
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -628,7 +628,7 @@ pub unsafe extern "C" fn potato_index_list_free(list: *mut potato_index_list) {
             // SAFETY: Non-NULL handle was allocated by this library and not yet freed.
             unsafe { drop(Box::from_raw(list)) };
         }
-    })
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -902,7 +902,7 @@ pub unsafe extern "C" fn potato_result_list_free(list: *mut potato_result_list) 
             // SAFETY: Non-NULL handle was allocated by this library and not yet freed.
             unsafe { drop(Box::from_raw(list)) };
         }
-    })
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,7 +1067,7 @@ pub unsafe extern "C" fn potato_query_log_free(log: *mut potato_query_log) {
             // SAFETY: Non-NULL handle was allocated by this library and not yet freed.
             unsafe { drop(Box::from_raw(log)) };
         }
-    })
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1874,7 +1874,7 @@ pub unsafe extern "C" fn potato_string_free(s: *mut c_char) {
             // SAFETY: Non-NULL string was returned by `CString::into_raw` from this library.
             unsafe { drop(CString::from_raw(s)) };
         }
-    })
+    });
 }
 
 /// Frees a query result.
@@ -1889,7 +1889,7 @@ pub unsafe extern "C" fn potato_result_free(res: *mut potato_result) {
             // SAFETY: Non-NULL handle was allocated by this library and not yet freed.
             unsafe { drop(Box::from_raw(res)) };
         }
-    })
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2171,5 +2171,5 @@ pub unsafe extern "C" fn potato_stream_free(stream: *mut potato_stream) {
             // SAFETY: Non-NULL handle was allocated by this library and not yet freed.
             unsafe { drop(Box::from_raw(stream)) };
         }
-    })
+    });
 }
