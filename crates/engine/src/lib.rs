@@ -2240,7 +2240,7 @@ impl PotatoDB {
             );
         }
 
-        let txn = self.active_txn.as_mut().unwrap();
+        let txn = self.active_txn.as_mut().ok_or("no active transaction")?;
         txn.catalog_snapshot = catalog_snapshot;
         txn.file_snapshot = file_snapshot;
         txn.rewrite_backups = HashMap::new();
@@ -3871,10 +3871,13 @@ impl PotatoDB {
         let mut applied = 0;
         for m in to_run {
             self.execute(&m.sql).await?;
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64;
+            let now_ms = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+            )
+            .unwrap_or(i64::MAX);
             if let Some(rec) = self
                 .catalog
                 .migrations
@@ -5113,7 +5116,11 @@ impl PotatoDB {
 
         if let Some(retention) = parse_retention_setting(sql) {
             self.wal_append_pending(sql)?;
-            let meta = self.catalog.tables.get_mut(table_name).unwrap();
+            let meta = self
+                .catalog
+                .tables
+                .get_mut(table_name)
+                .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
             meta.retention_seconds = retention;
             self.catalog.save().await?;
             return Ok(QueryResult::Message(match retention {
@@ -5136,7 +5143,11 @@ impl PotatoDB {
                     ..
                 } => {
                     let col = sql_column_to_catalog(column_def);
-                    let meta = self.catalog.tables.get_mut(table_name).unwrap();
+                    let meta = self
+                        .catalog
+                        .tables
+                        .get_mut(table_name)
+                        .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
                     if meta.columns.iter().any(|c| c.name == col.name) {
                         if *if_not_exists {
                             messages
@@ -5158,7 +5169,11 @@ impl PotatoDB {
                     ..
                 } => {
                     let col_name = column_names.first().map_or_default(|c| c.value.clone());
-                    let meta = self.catalog.tables.get_mut(table_name).unwrap();
+                    let meta = self
+                        .catalog
+                        .tables
+                        .get_mut(table_name)
+                        .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
                     if !meta.columns.iter().any(|c| c.name == col_name) {
                         if *col_if_exists {
                             messages.push(format!("Column '{col_name}' does not exist, skipping."));
@@ -5178,7 +5193,11 @@ impl PotatoDB {
                 } => {
                     let old_name = old_column_name.value.clone();
                     let new_name = new_column_name.value.clone();
-                    let meta = self.catalog.tables.get_mut(table_name).unwrap();
+                    let meta = self
+                        .catalog
+                        .tables
+                        .get_mut(table_name)
+                        .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
                     if let Some(col) = meta.columns.iter_mut().find(|c| c.name == old_name) {
                         col.name.clone_from(&new_name);
                         messages.push(format!("Column '{old_name}' renamed to '{new_name}'."));
@@ -5198,7 +5217,11 @@ impl PotatoDB {
         self.catalog.save().await?;
 
         self.ctx.deregister_table(table_name)?;
-        let meta = self.catalog.tables.get(table_name).unwrap();
+        let meta = self
+            .catalog
+            .tables
+            .get(table_name)
+            .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
         let schema = columns_to_schema(&meta.columns)?;
         let path = meta.path.clone();
         let pc = meta.partition_columns.clone();
@@ -5899,11 +5922,12 @@ impl PotatoDB {
     /// Scans the table and collects per-column statistics (null count,
     /// distinct count, min, max) and stores them in the catalog.
     async fn handle_analyze(&mut self, table_name: &str) -> Result<QueryResult, BoxError> {
-        if !self.catalog.tables.contains_key(table_name) {
-            return Err(format!("Table '{table_name}' does not exist").into());
-        }
-
-        let table_meta = self.catalog.tables.get(table_name).unwrap().clone();
+        let table_meta = self
+            .catalog
+            .tables
+            .get(table_name)
+            .ok_or_else(|| format!("Table '{table_name}' does not exist"))?
+            .clone();
 
         let count_sql = format!("SELECT COUNT(*) AS c FROM \"{table_name}\"");
         let count_df = self.ctx.sql(&count_sql).await?;
@@ -7710,7 +7734,7 @@ fn parse_scalar_value(s: &str, dt: &DataType) -> Option<ScalarValue> {
             .map(|v| ScalarValue::Boolean(Some(v))),
         DataType::Date32 => s.parse::<chrono::NaiveDate>().ok().map(|d| {
             ScalarValue::Date32(Some(
-                (d - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days() as i32,
+                (d - chrono::DateTime::UNIX_EPOCH.date_naive()).num_days() as i32,
             ))
         }),
         _ => None,
@@ -8100,18 +8124,18 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
     let mut current = String::new();
     let mut chars = sql.chars().peekable();
 
-    while let Some(&ch) = chars.peek() {
+    while let Some(ch) = chars.next() {
         match ch {
             // Single-quoted string literal — consume until matching quote.
             '\'' => {
-                current.push(chars.next().unwrap());
+                current.push(ch);
                 loop {
                     match chars.next() {
                         Some('\'') => {
                             current.push('\'');
                             // Escaped quote ('')
-                            if chars.peek() == Some(&'\'') {
-                                current.push(chars.next().unwrap());
+                            if chars.next_if_eq(&'\'').is_some() {
+                                current.push('\'');
                             } else {
                                 break;
                             }
@@ -8123,12 +8147,10 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
             }
             // Possible comment start
             '-' => {
-                chars.next();
                 if chars.peek() == Some(&'-') {
                     // Line comment — skip to end of line.
                     chars.next();
-                    while let Some(&c) = chars.peek() {
-                        chars.next();
+                    for c in chars.by_ref() {
                         if c == '\n' {
                             current.push(' ');
                             break;
@@ -8139,7 +8161,6 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
                 }
             }
             '/' => {
-                chars.next();
                 if chars.peek() == Some(&'*') {
                     // Block comment — skip until */.
                     chars.next();
@@ -8165,7 +8186,6 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
             }
             // Statement terminator
             ';' => {
-                chars.next();
                 let stmt = current.trim().to_string();
                 if !stmt.is_empty() {
                     statements.push(format!("{stmt};"));
@@ -8174,7 +8194,7 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
             }
             // Normal character
             _ => {
-                current.push(chars.next().unwrap());
+                current.push(ch);
             }
         }
     }
