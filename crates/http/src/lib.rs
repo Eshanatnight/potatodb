@@ -38,15 +38,42 @@ struct TableStats {
     oldest_file_age_secs: u64,
 }
 
+/// Error type returned by [`start_http`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Failed to bind the listener or serve HTTP requests.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 /// Starts the HTTP API server.
 ///
 /// # Errors
 ///
 /// Returns an error if binding to the address or serving fails.
-pub async fn start_http(
-    db: Arc<RwLock<PotatoDB>>,
-    bind_addr: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn start_http(db: Arc<RwLock<PotatoDB>>, bind_addr: &str) -> Result<(), Error> {
     let app = build_router(db);
     let listener = TcpListener::bind(bind_addr).await?;
     axum::serve(listener, app).await?;

@@ -33,5 +33,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     eprintln!("  psql -h 127.0.0.1 -p 5433 -U potatodb");
     eprintln!("  Password: potatodb");
 
-    start_server(&data_dir, &bind).await
+    start_server(&data_dir, &bind).await?;
+    Ok(())
 }

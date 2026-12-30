@@ -85,7 +85,10 @@ use sqlparser::parser::Parser;
 use url::Url;
 
 mod checkpoint_policy;
+mod error;
 mod sql_helpers;
+
+pub use error::Error;
 
 use checkpoint_policy::should_checkpoint_autocommit;
 use parquet::arrow::ArrowWriter;
@@ -101,7 +104,7 @@ use sql_helpers::{
     is_read_only_sql, normalize_explain_sql, parse_as_of_timestamp, strip_as_of_timestamp,
 };
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type BoxError = Error;
 
 /// Which part of constraint validation to run for a batch insert/flush.
 #[derive(Clone, Copy)]
@@ -758,7 +761,9 @@ impl PotatoDB {
             ObjPath::from(format!("{s3_prefix}/catalog.json"))
         };
 
-        let mut catalog = Catalog::load(store.clone(), catalog_obj_path).await?;
+        let mut catalog = Catalog::load(store.clone(), catalog_obj_path)
+            .await
+            .map_err(Error::catalog)?;
 
         let wal_base_dir = if data_location == DataLocationKind::Memory {
             None
@@ -1102,10 +1107,7 @@ impl PotatoDB {
     /// # Errors
     ///
     /// Returns an error if the object store cannot be listed.
-    pub async fn parquet_file_count(
-        &self,
-        table_name: &str,
-    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn parquet_file_count(&self, table_name: &str) -> Result<usize, Error> {
         Ok(self.list_parquet_files(table_name).await?.len())
     }
 
@@ -1114,10 +1116,7 @@ impl PotatoDB {
     /// # Errors
     ///
     /// Returns an error if the object store cannot be listed.
-    pub async fn table_total_bytes(
-        &self,
-        table_name: &str,
-    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn table_total_bytes(&self, table_name: &str) -> Result<u64, Error> {
         let prefix = self.table_obj_prefix(table_name);
         let entries: Vec<_> = self.store.list(Some(&prefix)).try_collect().await?;
         Ok(entries
@@ -1132,10 +1131,7 @@ impl PotatoDB {
     /// # Errors
     ///
     /// Returns an error if the object store cannot be listed.
-    pub async fn table_oldest_file_age_secs(
-        &self,
-        table_name: &str,
-    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn table_oldest_file_age_secs(&self, table_name: &str) -> Result<u64, Error> {
         let prefix = self.table_obj_prefix(table_name);
         let entries: Vec<_> = self.store.list(Some(&prefix)).try_collect().await?;
         let now = Utc::now();
@@ -1172,7 +1168,10 @@ impl PotatoDB {
             })
             .collect();
 
-        self.catalog.set_file_stats(table_name, file_stats).await?;
+        self.catalog
+            .set_file_stats(table_name, file_stats)
+            .await
+            .map_err(Error::catalog)?;
         Ok(())
     }
 
@@ -1217,7 +1216,10 @@ impl PotatoDB {
             });
         }
 
-        self.catalog.set_file_stats(table_name, file_stats).await?;
+        self.catalog
+            .set_file_stats(table_name, file_stats)
+            .await
+            .map_err(Error::catalog)?;
         Ok(())
     }
 
@@ -1602,7 +1604,11 @@ impl PotatoDB {
             };
             let name_end = name_start + name_end_rel;
             let seq_name = &out[name_start..name_end];
-            let value = self.catalog.next_sequence_value(seq_name).await?;
+            let value = self
+                .catalog
+                .next_sequence_value(seq_name)
+                .await
+                .map_err(Error::catalog)?;
             let replacement = value.to_string();
             let replace_end = name_end + 2;
             out.replace_range(start..replace_end, &replacement);
@@ -2064,7 +2070,7 @@ impl PotatoDB {
             .ok_or("No active transaction to COMMIT")?;
 
         self.catalog.set_in_transaction(false);
-        self.catalog.force_save().await?;
+        self.catalog.force_save().await.map_err(Error::catalog)?;
 
         for meta in &txn.deferred_deletes {
             self.delete_table_storage(meta).await?;
@@ -2116,7 +2122,7 @@ impl PotatoDB {
         }
 
         self.catalog.restore(txn.catalog_snapshot);
-        self.catalog.force_save().await?;
+        self.catalog.force_save().await.map_err(Error::catalog)?;
 
         for name in &current_table_names {
             let _ = self.ctx.deregister_table(name.as_str());
@@ -2389,7 +2395,10 @@ impl PotatoDB {
                 };
                 self.flush_table(table_name.trim_matches('"')).await?
             };
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(
                 sql,
                 started_at,
@@ -2435,7 +2444,10 @@ impl PotatoDB {
             if result.is_ok() {
                 self.wal_finish_autocommit(true)?;
             }
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("DROP FUNCTION ") {
@@ -2443,28 +2455,43 @@ impl PotatoDB {
             if result.is_ok() {
                 self.wal_finish_autocommit(true)?;
             }
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
 
         if upper.starts_with("CREATE USER ") {
             let result = self.handle_create_user(trimmed).await;
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("CREATE ROLE ") {
             let result = self.handle_create_role(trimmed).await;
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("GRANT ") {
             let result = self.handle_grant(trimmed).await;
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("REVOKE ") {
             let result = self.handle_revoke(trimmed).await;
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("LISTEN ") {
@@ -2489,17 +2516,26 @@ impl PotatoDB {
         }
         if upper.starts_with("CREATE FULLTEXT INDEX ") {
             let result = self.handle_create_fulltext_index(trimmed).await;
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("CREATE TRIGGER ") {
             let result = self.handle_create_trigger(trimmed).await;
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("DROP TRIGGER ") {
             let result = self.handle_drop_trigger(trimmed).await;
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("SAVEPOINT ") {
@@ -2533,7 +2569,10 @@ impl PotatoDB {
             if result.is_ok() {
                 self.wal_finish_autocommit(true)?;
             }
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper == "MIGRATE" || upper.starts_with("MIGRATE ") {
@@ -2541,7 +2580,10 @@ impl PotatoDB {
             if result.is_ok() {
                 self.wal_finish_autocommit(true)?;
             }
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("ADD REPLICA ") {
@@ -2575,7 +2617,10 @@ impl PotatoDB {
             if result.is_ok() {
                 self.wal_finish_autocommit(true)?;
             }
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper.starts_with("REFRESH MATERIALIZED VIEW ") {
@@ -2588,12 +2633,18 @@ impl PotatoDB {
             if result.is_ok() {
                 self.wal_finish_autocommit(true)?;
             }
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
         if upper == "CHECKPOINT" || upper == "CHECKPOINT;" {
             let result = self.handle_checkpoint();
-            self.catalog.flush_if_dirty().await?;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
             return self.finalize_query(sql, started_at, result);
         }
 
@@ -2637,7 +2688,10 @@ impl PotatoDB {
                 } else {
                     vac_result
                 };
-                self.catalog.flush_if_dirty().await?;
+                self.catalog
+                    .flush_if_dirty()
+                    .await
+                    .map_err(Error::catalog)?;
                 return self.finalize_query(sql, started_at, result);
             }
             if upper.starts_with("ANALYZE ") || upper == "ANALYZE" {
@@ -2646,7 +2700,10 @@ impl PotatoDB {
                     .nth(1)
                     .ok_or("ANALYZE requires a table name")?;
                 let result = self.handle_analyze(table_name).await;
-                self.catalog.flush_if_dirty().await?;
+                self.catalog
+                    .flush_if_dirty()
+                    .await
+                    .map_err(Error::catalog)?;
                 return self.finalize_query(sql, started_at, result);
             }
             let batches = self.collect_with_plan_cache(sql).await?;
@@ -2848,7 +2905,10 @@ impl PotatoDB {
             }
         }
 
-        self.catalog.flush_if_dirty().await?;
+        self.catalog
+            .flush_if_dirty()
+            .await
+            .map_err(Error::catalog)?;
         self.finalize_query(sql, started_at, result)
     }
 
@@ -3020,7 +3080,9 @@ impl PotatoDB {
             let _ = self.ctx.deregister_table(name);
         }
 
-        self.catalog = Catalog::load(self.store.clone(), ObjPath::from("catalog.json")).await?;
+        self.catalog = Catalog::load(self.store.clone(), ObjPath::from("catalog.json"))
+            .await
+            .map_err(Error::catalog)?;
         self.reload_tables().await?;
         Ok(())
     }
@@ -3544,7 +3606,7 @@ impl PotatoDB {
             body,
         };
         self.catalog.triggers.insert(name.clone(), def);
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!("Trigger '{name}' created.")))
     }
 
@@ -3561,7 +3623,7 @@ impl PotatoDB {
             .trim_matches('"')
             .to_string();
         self.catalog.triggers.remove(&name);
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!("Trigger '{name}' dropped.")))
     }
 
@@ -3764,7 +3826,7 @@ impl PotatoDB {
             },
         );
         self.catalog.user_roles.entry(name.clone()).or_default();
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!("User '{name}' created.")))
     }
 
@@ -3831,7 +3893,7 @@ impl PotatoDB {
         };
         self.catalog.migrations.push(record);
         self.catalog.migrations.sort_by_key(|m| m.version);
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!(
             "Migration {version} '{description}' registered."
         )))
@@ -3889,7 +3951,7 @@ impl PotatoDB {
             self.catalog.schema_version = m.version;
             applied += 1;
         }
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!(
             "Applied {applied} migration(s). Schema version: {}.",
             self.catalog.schema_version
@@ -3913,7 +3975,7 @@ impl PotatoDB {
                 name: role.clone(),
                 privileges: Vec::new(),
             });
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!("Role '{role}' created.")))
     }
 
@@ -3966,7 +4028,7 @@ impl PotatoDB {
                 role_def.privileges.push(priv_entry);
             }
         }
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!(
             "Granted '{privilege}' to '{target}'."
         )))
@@ -4001,7 +4063,7 @@ impl PotatoDB {
                 .privileges
                 .retain(|p| !(p.kind == privilege && p.table.as_deref() == Some(&table_name)));
         }
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!(
             "Revoked '{privilege}' from '{target}'."
         )))
@@ -4080,7 +4142,7 @@ impl PotatoDB {
             file_stats: Vec::new(),
             deletion_vectors: Vec::new(),
         };
-        self.catalog.add_table(meta).await?;
+        self.catalog.add_table(meta).await.map_err(Error::catalog)?;
         self.refresh_table_file_stats(&table_name).await?;
 
         Ok(QueryResult::Message(format!(
@@ -4152,7 +4214,7 @@ impl PotatoDB {
             file_stats: Vec::new(),
             deletion_vectors: Vec::new(),
         };
-        self.catalog.add_table(meta).await?;
+        self.catalog.add_table(meta).await.map_err(Error::catalog)?;
         self.refresh_table_file_stats(table_name).await?;
 
         Ok(QueryResult::Message(format!(
@@ -4250,7 +4312,10 @@ impl PotatoDB {
             logical_only: false,
             primary: true,
         };
-        self.catalog.add_index(index_def).await?;
+        self.catalog
+            .add_index(index_def)
+            .await
+            .map_err(Error::catalog)?;
 
         let table_schema = columns_to_schema(&table_meta.columns)?;
         if self.is_local_disk() {
@@ -4318,7 +4383,8 @@ impl PotatoDB {
         let meta = self
             .catalog
             .remove_table(name)
-            .await?
+            .await
+            .map_err(Error::catalog)?
             .ok_or_else(|| format!("Table '{name}' does not exist"))?;
         self.ctx.deregister_table(name)?;
         self.invalidate_uniqueness_cache_for_table(name);
@@ -4360,7 +4426,8 @@ impl PotatoDB {
         let index_def = self
             .catalog
             .remove_index(name)
-            .await?
+            .await
+            .map_err(Error::catalog)?
             .ok_or_else(|| format!("Index '{name}' does not exist"))?;
         let table_name = &index_def.table_name;
         let has_primary = self
@@ -4437,7 +4504,8 @@ impl PotatoDB {
                 min_value,
                 max_value,
             })
-            .await?;
+            .await
+            .map_err(Error::catalog)?;
 
         Ok(QueryResult::Message(format!("Sequence '{name}' created.")))
     }
@@ -4458,7 +4526,10 @@ impl PotatoDB {
         }
 
         self.wal_append_pending(&format!("DROP SEQUENCE \"{name}\""))?;
-        self.catalog.remove_sequence(name).await?;
+        self.catalog
+            .remove_sequence(name)
+            .await
+            .map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!("Sequence '{name}' dropped.")))
     }
 
@@ -4467,7 +4538,10 @@ impl PotatoDB {
     async fn handle_create_function(&mut self, sql: &str) -> Result<QueryResult, BoxError> {
         let def = parse_create_function(sql)?;
         self.wal_append_pending(sql)?;
-        self.catalog.add_udf(def.clone()).await?;
+        self.catalog
+            .add_udf(def.clone())
+            .await
+            .map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!(
             "Function '{}' created.",
             def.name
@@ -4487,7 +4561,10 @@ impl PotatoDB {
             };
         }
         self.wal_append_pending(sql)?;
-        self.catalog.remove_udf(&name).await?;
+        self.catalog
+            .remove_udf(&name)
+            .await
+            .map_err(Error::catalog)?;
         Ok(QueryResult::Message(format!("Function '{name}' dropped.")))
     }
 
@@ -5122,7 +5199,7 @@ impl PotatoDB {
                 .get_mut(table_name)
                 .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
             meta.retention_seconds = retention;
-            self.catalog.save().await?;
+            self.catalog.save().await.map_err(Error::catalog)?;
             return Ok(QueryResult::Message(match retention {
                 Some(secs) => {
                     format!("Retention policy set on '{table_name}' to {secs} second(s).")
@@ -5214,7 +5291,7 @@ impl PotatoDB {
             }
         }
 
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
 
         self.ctx.deregister_table(table_name)?;
         let meta = self
@@ -5264,7 +5341,7 @@ impl PotatoDB {
                 index.table_name = new_name.to_string();
             }
         }
-        self.catalog.save().await?;
+        self.catalog.save().await.map_err(Error::catalog)?;
 
         let _ = self.ctx.deregister_table(old_name);
         let schema = columns_to_schema(&meta.columns)?;
@@ -5328,7 +5405,8 @@ impl PotatoDB {
                 materialized,
                 backing_table,
             })
-            .await?;
+            .await
+            .map_err(Error::catalog)?;
 
         Ok(QueryResult::Message(format!(
             "{} view '{view_name}' created.",
@@ -5359,7 +5437,11 @@ impl PotatoDB {
         };
         self.wal_append_pending(&drop_sql)?;
 
-        let removed = self.catalog.remove_view(name).await?;
+        let removed = self
+            .catalog
+            .remove_view(name)
+            .await
+            .map_err(Error::catalog)?;
         let _ = self.ctx.deregister_table(name);
         if let Some(view) = removed
             && view.materialized
@@ -6008,7 +6090,10 @@ impl PotatoDB {
             row_count,
             columns: col_stats,
         };
-        self.catalog.set_statistics(table_name, stats).await?;
+        self.catalog
+            .set_statistics(table_name, stats)
+            .await
+            .map_err(Error::catalog)?;
         self.refresh_table_file_stats(table_name).await?;
 
         Ok(QueryResult::Message(format!(
