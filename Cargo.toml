@@ -4,6 +4,7 @@ members = [
     "crates/display",
     "crates/engine",
     "crates/ffi",
+    "crates/gui",
     "crates/nodejs",
     "crates/repl",
     "crates/tui",
@@ -42,7 +43,11 @@ tempfile = "3"
 async-recursion = "1"
 async-trait = "0.1"
 crc32fast = "1"
+eframe = "0.38"
+egui = "0.38"
+egui_extras = "0.38"
 mimalloc = "0.1"
+rfd = "0.18"
 
 potatodb-catalog = { path = "crates/catalog" }
 potatodb-display = { path = "crates/display" }

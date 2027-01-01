@@ -1,0 +1,2437 @@
+//! Minimal desktop GUI for `PotatoDB` styled after the rendered mockups.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use egui::text::{CCursor, CCursorRange};
+use egui::{
+    Align, CentralPanel, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modifiers,
+    Panel, RichText, ScrollArea, Sense, Shadow, Stroke, TextEdit, ViewportCommand, pos2, vec2,
+};
+use egui_extras::{Column, TableBuilder};
+
+use crate::completion::{
+    Completion, build_candidates, byte_to_char_index, char_to_byte_index, word_before_cursor,
+};
+use crate::connection::{ConnectionConfig, ConnectionMode};
+use crate::error::Error;
+use crate::export::{ExportFormat, format_export, replace_extension};
+use crate::fonts::install_fonts;
+use crate::history::{History, HistoryStep};
+use crate::recent::{RecentDatabases, display_name, display_subtitle};
+use crate::results::{CellKind, QueryResults, classify_cell};
+use crate::settings::{
+    LayoutOrder, MAX_FONT_SIZE, MAX_PREVIEW_LIMIT, MIN_FONT_SIZE, MIN_PREVIEW_LIMIT, SettingsStore,
+};
+use crate::sql::{highlight_sql_job, should_execute_on_enter, strip_sql_comments};
+use crate::theme::{Palette, ThemeChoice, apply_palette};
+use crate::worker::{DbCommand, DbEvent, DbHandle};
+
+const TOAST_DURATION: Duration = Duration::from_secs(3);
+const SIDEBAR_HIDE_WIDTH: f32 = 540.0;
+const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
+const MAX_COMPLETION_ITEMS: usize = 8;
+const QUERY_EDITOR_ID: &str = "potatodb_sql_input";
+const EXPORT_PATH_ID: &str = "potatodb_export_path";
+const TABLE_FILTER_ID: &str = "potatodb_table_filter";
+const MAC_TRAFFIC_LIGHT_PAD: f32 = 74.0;
+const ROW_HEIGHT: f32 = 32.0;
+const HEADER_HEIGHT: f32 = 30.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Sidebar,
+    Results,
+    Query,
+}
+
+impl Focus {
+    const fn next(self) -> Self {
+        match self {
+            Self::Sidebar => Self::Results,
+            Self::Results => Self::Query,
+            Self::Query => Self::Sidebar,
+        }
+    }
+
+    const fn prev(self) -> Self {
+        match self {
+            Self::Sidebar => Self::Query,
+            Self::Results => Self::Sidebar,
+            Self::Query => Self::Results,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalKind {
+    None,
+    Help,
+    Export,
+    OpenDb,
+    Settings,
+}
+
+#[derive(Default)]
+struct PendingUi {
+    cursor_char: Option<usize>,
+    focus_query: bool,
+    scroll_to_selected_row: bool,
+}
+
+struct Toast {
+    message: String,
+    is_error: bool,
+    expires: Instant,
+}
+
+struct OpenDbDialog {
+    mode: ConnectionMode,
+    local_path: String,
+    s3_url: String,
+    s3_endpoint: String,
+    s3_region: String,
+    s3_allow_http: bool,
+    wal_dir: String,
+    error: Option<String>,
+    connecting: bool,
+}
+
+impl OpenDbDialog {
+    fn from_config(cfg: &ConnectionConfig) -> Self {
+        let mode = ConnectionMode::infer(&cfg.data_dir);
+        let (local_path, s3_url) = match mode {
+            ConnectionMode::S3 => ("./potatodb_data".to_string(), cfg.data_dir.clone()),
+            ConnectionMode::Local | ConnectionMode::InMemory => {
+                (cfg.data_dir.clone(), "s3://my-bucket/potatodb".to_string())
+            }
+        };
+        Self {
+            mode,
+            local_path,
+            s3_url,
+            s3_endpoint: cfg.s3_endpoint.clone().unwrap_or_default(),
+            s3_region: cfg.s3_region.clone(),
+            s3_allow_http: cfg.s3_allow_http,
+            wal_dir: cfg.wal_dir.clone().unwrap_or_default(),
+            error: None,
+            connecting: false,
+        }
+    }
+
+    fn build_config(&self) -> Result<ConnectionConfig, String> {
+        match self.mode {
+            ConnectionMode::Local => {
+                let path = self.local_path.trim();
+                if path.is_empty() {
+                    return Err("Please enter a local directory path.".to_string());
+                }
+                Ok(ConnectionConfig {
+                    data_dir: path.to_string(),
+                    ..ConnectionConfig::default()
+                })
+            }
+            ConnectionMode::InMemory => Ok(ConnectionConfig {
+                data_dir: ":memory:".to_string(),
+                ..ConnectionConfig::default()
+            }),
+            ConnectionMode::S3 => {
+                let url = self.s3_url.trim();
+                if !url.starts_with("s3://") {
+                    return Err("S3 URL must start with s3://".to_string());
+                }
+                Ok(ConnectionConfig {
+                    data_dir: url.to_string(),
+                    s3_endpoint: non_empty_opt(&self.s3_endpoint),
+                    s3_region: if self.s3_region.trim().is_empty() {
+                        "us-east-1".to_string()
+                    } else {
+                        self.s3_region.trim().to_string()
+                    },
+                    s3_allow_http: self.s3_allow_http,
+                    wal_dir: non_empty_opt(&self.wal_dir),
+                })
+            }
+        }
+    }
+}
+
+fn non_empty_opt(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Interactive desktop GUI state for `PotatoDB`.
+pub struct PotatoApp {
+    worker: DbHandle,
+    focus: Focus,
+    settings: SettingsStore,
+    table_filter: String,
+    sql_input: String,
+    cursor_char: usize,
+    pending: PendingUi,
+    results: QueryResults,
+    selected_row: Option<usize>,
+    results_h_scroll: usize,
+    history: History,
+    recent: RecentDatabases,
+    status: String,
+    elapsed: String,
+    busy: bool,
+    tables: Vec<String>,
+    selected_table: usize,
+    schema_cache: HashMap<String, Vec<(String, String)>>,
+    data_url: String,
+    palette: Palette,
+    modal: ModalKind,
+    toast: Option<Toast>,
+    export_path: String,
+    export_format: ExportFormat,
+    preview_limit_draft: String,
+    open_dialog: OpenDbDialog,
+    completion: Option<Completion>,
+    query_rect: egui::Rect,
+}
+
+impl PotatoApp {
+    /// Creates the GUI application, loads persistent settings, and opens the initial database.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        connection_override: Option<ConnectionConfig>,
+        theme_override: Option<ThemeChoice>,
+    ) -> Result<Self, Error> {
+        let mut settings = SettingsStore::load_default();
+        let recent = RecentDatabases::load_default();
+
+        if let Some(theme) = theme_override {
+            settings.get_mut().theme = theme;
+        }
+        let active_theme = settings.get().theme;
+        let palette = Palette::from_choice(active_theme);
+        install_fonts(&cc.egui_ctx);
+        apply_palette(&cc.egui_ctx, palette);
+
+        let initial_config = connection_override.unwrap_or_else(|| {
+            if settings.get().reopen_last_database
+                && let Some(last) = recent.entries().first()
+            {
+                ConnectionConfig {
+                    data_dir: last.clone(),
+                    ..ConnectionConfig::default()
+                }
+            } else {
+                ConnectionConfig::default()
+            }
+        });
+
+        let preview_limit = settings.get().preview_limit;
+        let default_export_format = settings.get().default_export_format;
+        let export_path = replace_extension("results.csv", default_export_format);
+        let preview_limit_draft = preview_limit.to_string();
+
+        let worker = DbHandle::spawn(cc.egui_ctx.clone())?;
+        worker.send(DbCommand::SetTiming(settings.get().show_timing));
+        let data_url = initial_config.data_dir.clone();
+        let open_dialog = OpenDbDialog::from_config(&initial_config);
+        worker.send(DbCommand::Open {
+            config: initial_config,
+            preview_limit,
+        });
+
+        Ok(Self {
+            worker,
+            focus: Focus::Query,
+            settings,
+            table_filter: String::new(),
+            sql_input: String::new(),
+            cursor_char: 0,
+            pending: PendingUi {
+                focus_query: true,
+                ..PendingUi::default()
+            },
+            results: QueryResults::default(),
+            selected_row: None,
+            results_h_scroll: 0,
+            history: History::load_default(),
+            recent,
+            status: "Opening database…".to_string(),
+            elapsed: String::new(),
+            busy: true,
+            tables: Vec::new(),
+            selected_table: 0,
+            schema_cache: HashMap::new(),
+            data_url,
+            palette,
+            modal: ModalKind::None,
+            toast: None,
+            export_path,
+            export_format: default_export_format,
+            preview_limit_draft,
+            open_dialog,
+            completion: None,
+            query_rect: egui::Rect::NOTHING,
+        })
+    }
+
+    fn set_toast(&mut self, message: String, is_error: bool) {
+        self.toast = Some(Toast {
+            message,
+            is_error,
+            expires: Instant::now() + TOAST_DURATION,
+        });
+    }
+
+    fn tick_toast(&mut self, ctx: &egui::Context) {
+        if let Some(toast) = &self.toast {
+            let now = Instant::now();
+            if now >= toast.expires {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(toast.expires - now);
+            }
+        }
+    }
+
+    fn cycle_theme(&mut self, ctx: &egui::Context) {
+        let next = self.settings.get().theme.next();
+        self.apply_theme(ctx, next);
+        self.settings.save();
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context, theme: ThemeChoice) {
+        self.settings.get_mut().theme = theme;
+        self.palette = Palette::from_choice(theme);
+        apply_palette(ctx, self.palette);
+    }
+
+    fn drain_worker_events(&mut self) {
+        while let Some(event) = self.worker.try_recv() {
+            match event {
+                DbEvent::Opened { data_url, tables } => self.handle_opened(&data_url, tables),
+                DbEvent::OpenFailed { data_url, error } => {
+                    self.handle_open_failed(&data_url, error);
+                }
+                DbEvent::QueryFinished {
+                    results,
+                    status,
+                    elapsed,
+                    toast,
+                    tables,
+                    clear_schema_cache,
+                } => {
+                    self.handle_query_finished(
+                        results,
+                        status,
+                        elapsed,
+                        toast,
+                        tables,
+                        clear_schema_cache,
+                    );
+                }
+                DbEvent::SchemaLoaded {
+                    table_name,
+                    columns,
+                } => {
+                    self.schema_cache.insert(table_name, columns);
+                }
+            }
+        }
+    }
+
+    fn handle_opened(&mut self, data_url: &str, tables: Vec<String>) {
+        let has_tables = !tables.is_empty();
+        self.recent.record(data_url);
+        data_url.clone_into(&mut self.data_url);
+        self.tables = tables;
+        self.selected_table = 0;
+        self.schema_cache.clear();
+        self.results = QueryResults::default();
+        self.selected_row = None;
+        self.results_h_scroll = 0;
+        self.open_dialog.error = None;
+        self.open_dialog.connecting = false;
+        if self.modal == ModalKind::OpenDb {
+            self.modal = ModalKind::None;
+        }
+        self.busy = has_tables;
+        self.status = if has_tables {
+            "Loading…".to_string()
+        } else {
+            "Connected".to_string()
+        };
+        self.elapsed.clear();
+        self.set_toast(format!("Opened {}", display_name(data_url)), false);
+    }
+
+    fn handle_open_failed(&mut self, data_url: &str, error: String) {
+        self.busy = false;
+        self.open_dialog.connecting = false;
+        let msg = if data_url.is_empty() {
+            error
+        } else {
+            format!("Failed to open {data_url}: {error}")
+        };
+        self.open_dialog.error = Some(msg.clone());
+        self.status = "Open failed".to_string();
+        self.results = QueryResults::from_error(&msg);
+        self.set_toast("Failed to open database".to_string(), true);
+    }
+
+    fn handle_query_finished(
+        &mut self,
+        results: QueryResults,
+        status: String,
+        elapsed: String,
+        toast: Option<String>,
+        tables: Option<Vec<String>>,
+        clear_schema_cache: bool,
+    ) {
+        self.busy = false;
+        self.selected_row = (results.row_count() > 0).then_some(0);
+        self.pending.scroll_to_selected_row = self.selected_row.is_some();
+        self.results_h_scroll = 0;
+        self.results = results;
+        self.status = status;
+        self.elapsed = elapsed;
+        if let Some(msg) = toast {
+            self.set_toast(msg, false);
+        }
+        if clear_schema_cache {
+            self.schema_cache.clear();
+        }
+        if let Some(new_tables) = tables {
+            self.tables = new_tables;
+            if self.selected_table >= self.tables.len() {
+                self.selected_table = self.tables.len().saturating_sub(1);
+            }
+            if clear_schema_cache && let Some(name) = self.tables.get(self.selected_table) {
+                self.worker.send(DbCommand::LoadSchema(name.clone()));
+            }
+        }
+    }
+
+    fn open_config(&mut self, cfg: ConnectionConfig) {
+        self.open_dialog.error = None;
+        self.open_dialog.connecting = true;
+        self.busy = true;
+        self.status = format!("Opening {}…", display_name(&cfg.data_dir));
+        let preview_limit = self.settings.get().preview_limit;
+        self.worker.send(DbCommand::Open {
+            config: cfg,
+            preview_limit,
+        });
+    }
+
+    fn execute_current_input(&mut self) {
+        let raw = self.sql_input.clone();
+        if raw.trim().is_empty() {
+            return;
+        }
+        self.history.push(&raw);
+        self.sql_input.clear();
+        self.cursor_char = 0;
+        self.pending.cursor_char = Some(0);
+        self.completion = None;
+
+        let sql = strip_sql_comments(&raw);
+        if !sql.is_empty() {
+            self.dispatch_execute(sql);
+        }
+    }
+
+    fn dispatch_execute(&mut self, sql: String) {
+        self.busy = true;
+        self.status = "Running…".to_string();
+        self.worker.send(DbCommand::Execute(sql));
+    }
+
+    fn preview_selected_table(&mut self) {
+        if let Some(name) = self.tables.get(self.selected_table).cloned() {
+            self.busy = true;
+            self.status = "Loading…".to_string();
+            let limit = self.settings.get().preview_limit;
+            self.worker.send(DbCommand::PreviewTable { name, limit });
+        }
+    }
+
+    fn describe_selected_table(&mut self) {
+        if let Some(name) = self.tables.get(self.selected_table) {
+            let escaped = name.replace('\'', "''");
+            let sql = format!(
+                "SELECT column_name, data_type, is_nullable \
+                 FROM information_schema.columns \
+                 WHERE table_name = '{escaped}'"
+            );
+            self.dispatch_execute(sql);
+        }
+    }
+
+    fn open_export_modal(&mut self, format: Option<ExportFormat>) {
+        if !self.results.has_tabular_data() {
+            self.set_toast("No results to export".to_string(), false);
+            return;
+        }
+        if let Some(fmt) = format {
+            self.export_format = fmt;
+            self.export_path = replace_extension(&self.export_path, fmt);
+        }
+        self.modal = ModalKind::Export;
+    }
+
+    fn clear_results(&mut self) {
+        self.results = QueryResults::default();
+        self.selected_row = None;
+        self.results_h_scroll = 0;
+        self.status.clear();
+        self.elapsed.clear();
+    }
+
+    fn perform_export(&mut self) {
+        let table = self
+            .tables
+            .get(self.selected_table)
+            .map_or("table", String::as_str);
+        let content = format_export(&self.results, self.export_format, table);
+        match std::fs::write(&self.export_path, content) {
+            Ok(()) => self.set_toast(
+                format!(
+                    "Exported {} rows to {}",
+                    self.results.row_count(),
+                    self.export_path
+                ),
+                false,
+            ),
+            Err(err) => self.set_toast(format!("Export failed: {err}"), true),
+        }
+        self.modal = ModalKind::None;
+    }
+
+    fn trigger_tab_complete(&mut self) {
+        if let Some(ref mut comp) = self.completion {
+            if comp.candidates.is_empty() {
+                self.completion = None;
+                return;
+            }
+            comp.index = (comp.index + 1) % comp.candidates.len();
+            let next = comp.candidates[comp.index].clone();
+            apply_completion_slice(&mut self.sql_input, comp, &next);
+            let new_char = byte_to_char_index(&self.sql_input, comp.end_byte);
+            self.cursor_char = new_char;
+            self.pending.cursor_char = Some(new_char);
+            return;
+        }
+
+        let (start_byte, prefix) = word_before_cursor(&self.sql_input, self.cursor_char);
+        if prefix.is_empty() {
+            return;
+        }
+        let candidates = build_candidates(&prefix, &self.tables, &self.schema_cache);
+        if candidates.is_empty() {
+            return;
+        }
+        let first = candidates[0].clone();
+        let end_byte = char_to_byte_index(&self.sql_input, self.cursor_char);
+        let mut comp = Completion {
+            start_byte,
+            end_byte,
+            candidates,
+            index: 0,
+        };
+        apply_completion_slice(&mut self.sql_input, &mut comp, &first);
+        let new_char = byte_to_char_index(&self.sql_input, comp.end_byte);
+        self.cursor_char = new_char;
+        self.pending.cursor_char = Some(new_char);
+        self.completion = Some(comp);
+    }
+
+    fn apply_completion_index(&mut self, idx: usize) {
+        let Some(ref mut comp) = self.completion else {
+            return;
+        };
+        if let Some(choice) = comp.candidates.get(idx).cloned() {
+            comp.index = idx;
+            apply_completion_slice(&mut self.sql_input, comp, &choice);
+            let new_char = byte_to_char_index(&self.sql_input, comp.end_byte);
+            self.cursor_char = new_char;
+            self.pending.cursor_char = Some(new_char);
+        }
+        self.completion = None;
+        self.pending.focus_query = true;
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        match self.modal {
+            ModalKind::Help => {
+                if ctx.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Escape)
+                        || i.consume_key(Modifiers::NONE, Key::F1)
+                        || i.consume_key(Modifiers::NONE, Key::Q)
+                }) {
+                    self.modal = ModalKind::None;
+                }
+                return;
+            }
+            ModalKind::Export => {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    self.modal = ModalKind::None;
+                } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                    self.export_format = self.export_format.next();
+                    self.export_path = replace_extension(&self.export_path, self.export_format);
+                } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                    self.perform_export();
+                }
+                return;
+            }
+            ModalKind::OpenDb | ModalKind::Settings => {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    self.modal = ModalKind::None;
+                }
+                return;
+            }
+            ModalKind::None => {}
+        }
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q))
+            || (self.focus != Focus::Query
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Q)))
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1))
+            || (self.focus != Focus::Query
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Questionmark)))
+        {
+            self.modal = ModalKind::Help;
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            self.preview_limit_draft = self.settings.get().preview_limit.to_string();
+            self.modal = ModalKind::Settings;
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.settings.get_mut().sidebar_visible = !self.settings.get().sidebar_visible;
+            self.settings.save();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+            self.open_export_modal(None);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
+            self.clear_results();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+            self.open_dialog.error = None;
+            self.modal = ModalKind::OpenDb;
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.completion = None;
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
+            self.completion = None;
+            self.focus = self.focus.prev();
+            if self.focus == Focus::Query {
+                self.pending.focus_query = true;
+            }
+            return;
+        }
+        if self.focus != Focus::Query && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
+        {
+            self.focus = self.focus.next();
+            if self.focus == Focus::Query {
+                self.pending.focus_query = true;
+            }
+            return;
+        }
+
+        match self.focus {
+            Focus::Query => self.handle_query_shortcuts(ctx),
+            Focus::Sidebar => self.handle_sidebar_shortcuts(ctx),
+            Focus::Results => self.handle_results_shortcuts(ctx),
+        }
+    }
+
+    fn handle_query_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+            self.trigger_tab_complete();
+            self.pending.focus_query = true;
+            return;
+        }
+
+        let exec_chord = ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::F5)
+                || i.consume_key(Modifiers::COMMAND, Key::Enter)
+                || i.consume_key(Modifiers::CTRL, Key::Enter)
+                || i.consume_key(Modifiers::ALT, Key::Enter)
+                || i.consume_key(Modifiers::CTRL, Key::J)
+        });
+        if exec_chord {
+            self.execute_current_input();
+            return;
+        }
+
+        if self.settings.get().execute_on_semicolon_enter
+            && should_execute_on_enter(&self.sql_input)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+        {
+            self.execute_current_input();
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::U)) {
+            self.clear_to_line_start();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K)) {
+            self.clear_to_line_end();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::W)) {
+            self.sql_input.clear();
+            self.cursor_char = 0;
+            self.pending.cursor_char = Some(0);
+            self.completion = None;
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::D)) {
+            self.describe_selected_table();
+            return;
+        }
+
+        let cursor_byte = char_to_byte_index(&self.sql_input, self.cursor_char);
+        let on_first_line = !self.sql_input[..cursor_byte].contains('\n');
+        let on_last_line = !self.sql_input[cursor_byte..].contains('\n');
+
+        if on_first_line && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            if let Some(entry) = self.history.previous().map(str::to_string) {
+                self.cursor_char = entry.chars().count();
+                self.sql_input = entry;
+                self.pending.cursor_char = Some(self.cursor_char);
+                self.completion = None;
+            }
+        } else if on_last_line && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
+        {
+            match self.history.next_entry() {
+                HistoryStep::Entry(entry) => {
+                    self.sql_input = entry.to_string();
+                    self.cursor_char = 0;
+                    self.pending.cursor_char = Some(0);
+                    self.completion = None;
+                }
+                HistoryStep::Cleared => {
+                    self.sql_input.clear();
+                    self.cursor_char = 0;
+                    self.pending.cursor_char = Some(0);
+                    self.completion = None;
+                }
+                HistoryStep::Inactive => {}
+            }
+        }
+    }
+
+    fn clear_to_line_start(&mut self) {
+        let cursor_byte = char_to_byte_index(&self.sql_input, self.cursor_char);
+        let line_start = self.sql_input[..cursor_byte]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        self.sql_input.replace_range(line_start..cursor_byte, "");
+        self.cursor_char = byte_to_char_index(&self.sql_input, line_start);
+        self.pending.cursor_char = Some(self.cursor_char);
+        self.completion = None;
+    }
+
+    fn clear_to_line_end(&mut self) {
+        let cursor_byte = char_to_byte_index(&self.sql_input, self.cursor_char);
+        let line_end = self.sql_input[cursor_byte..]
+            .find('\n')
+            .map_or(self.sql_input.len(), |i| cursor_byte + i);
+        self.sql_input.replace_range(cursor_byte..line_end, "");
+        self.pending.cursor_char = Some(self.cursor_char);
+        self.completion = None;
+    }
+
+    fn handle_sidebar_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.tables.is_empty() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            self.selected_table = self.selected_table.saturating_sub(1);
+            self.ensure_selected_schema_loaded();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            self.selected_table = (self.selected_table + 1).min(self.tables.len() - 1);
+            self.ensure_selected_schema_loaded();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.preview_selected_table();
+        }
+    }
+
+    fn ensure_selected_schema_loaded(&self) {
+        if let Some(name) = self.tables.get(self.selected_table)
+            && !self.schema_cache.contains_key(name)
+        {
+            self.worker.send(DbCommand::LoadSchema(name.clone()));
+        }
+    }
+
+    fn handle_results_shortcuts(&mut self, ctx: &egui::Context) {
+        let row_count = self.results.row_count();
+        if row_count == 0 {
+            return;
+        }
+        let max_row = row_count - 1;
+        let page = 12usize;
+        let mut moved = false;
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            self.selected_row = Some(self.selected_row.unwrap_or(0).saturating_sub(1));
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            self.selected_row = Some(self.selected_row.map_or(0, |r| (r + 1).min(max_row)));
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+            self.selected_row = Some(self.selected_row.unwrap_or(0).saturating_sub(page));
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+            self.selected_row = Some(self.selected_row.map_or(0, |r| (r + page).min(max_row)));
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+            self.selected_row = Some(0);
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
+            self.selected_row = Some(max_row);
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            self.results_h_scroll = self.results_h_scroll.saturating_sub(1);
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            let max_col = self.results.headers.len().saturating_sub(1);
+            self.results_h_scroll = (self.results_h_scroll + 1).min(max_col);
+        }
+
+        if moved {
+            self.pending.scroll_to_selected_row = true;
+        }
+    }
+
+    // ── Title bar ────────────────────────────────────────────────────────────
+
+    fn draw_title_bar(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let frame = Frame::NONE
+            .fill(p.mantle)
+            .inner_margin(Margin::symmetric(14, 0));
+
+        let resp = Panel::top("top_title_bar")
+            .exact_size(42.0)
+            .show_separator_line(false)
+            .frame(frame)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if cfg!(target_os = "macos") {
+                        ui.add_space(MAC_TRAFFIC_LIGHT_PAD);
+                    }
+
+                    // Minimal `pdb` badge (compact centered pill in dark, clean wordmark in light).
+                    if p.is_light {
+                        ui.label(RichText::new("pdb").color(p.accent1).strong().size(14.0));
+                    } else {
+                        let (badge_rect, _) =
+                            ui.allocate_exact_size(vec2(38.0, 22.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(badge_rect, CornerRadius::same(5), p.accent2);
+                        ui.painter().text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "pdb",
+                            FontId::monospace(12.0),
+                            p.crust,
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    let db_label = if p.is_light {
+                        format!("{} ▾", display_name(&self.data_url))
+                    } else {
+                        self.data_url.clone()
+                    };
+                    let crumb = ghost_button(ui, &db_label, p.subtext0, 13.0)
+                        .on_hover_text("Switch database (⌘O / Ctrl+O)");
+                    if crumb.clicked() {
+                        self.open_dialog.error = None;
+                        self.modal = ModalKind::OpenDb;
+                    }
+
+                    if self.busy {
+                        ui.add_space(6.0);
+                        ui.spinner();
+                    }
+
+                    self.draw_title_bar_actions(ui);
+                });
+            });
+
+        // Paint hairline bottom divider and allow dragging the window from empty title bar space.
+        let rect = resp.response.rect;
+        ui.painter()
+            .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.border));
+        let drag_resp = ui.interact(
+            rect.shrink2(vec2(160.0, 0.0)),
+            Id::unique("title_bar_drag"),
+            Sense::drag(),
+        );
+        if drag_resp.drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+
+    fn draw_title_bar_actions(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ghost_button(ui, "?", p.subtext0, 14.0)
+                .on_hover_text("Keybindings (F1)")
+                .clicked()
+            {
+                self.modal = ModalKind::Help;
+            }
+            if ghost_button(ui, "⚙", p.subtext0, 14.0)
+                .on_hover_text("Settings (Ctrl/Cmd+,)")
+                .clicked()
+            {
+                self.preview_limit_draft = self.settings.get().preview_limit.to_string();
+                self.modal = ModalKind::Settings;
+            }
+            if ghost_button(ui, self.settings.get().theme.glyph(), p.subtext0, 14.0)
+                .on_hover_text(format!("Theme: {} (click to cycle)", p.name))
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.cycle_theme(&ctx);
+            }
+            if ghost_button(
+                ui,
+                self.settings.get().layout_order.glyph(),
+                p.subtext0,
+                13.5,
+            )
+            .on_hover_text("Toggle SQL position (top / bottom)")
+            .clicked()
+            {
+                self.settings.get_mut().layout_order = self.settings.get().layout_order.toggle();
+                self.settings.save();
+            }
+            if ghost_button(ui, "◫", p.subtext0, 14.0)
+                .on_hover_text("Toggle sidebar (Ctrl/Cmd+B)")
+                .clicked()
+            {
+                self.settings.get_mut().sidebar_visible = !self.settings.get().sidebar_visible;
+                self.settings.save();
+            }
+            ui.add_space(2.0);
+            if ghost_button(ui, "Open", p.subtext1, 12.5)
+                .on_hover_text("Open database (Ctrl/Cmd+O)")
+                .clicked()
+            {
+                self.open_dialog.error = None;
+                self.modal = ModalKind::OpenDb;
+            }
+        });
+    }
+
+    // ── Status bar ───────────────────────────────────────────────────────────
+
+    fn draw_status_bar(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let frame = Frame::NONE
+            .fill(p.mantle)
+            .inner_margin(Margin::symmetric(14, 0));
+
+        let resp = Panel::bottom("bottom_status_bar")
+            .exact_size(26.0)
+            .show_separator_line(false)
+            .frame(frame)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if let Some(toast) = &self.toast {
+                        let color = if toast.is_error { p.error } else { p.success };
+                        ui.label(RichText::new(&toast.message).color(color).size(11.5));
+                    } else if !self.status.is_empty() {
+                        let text = if self.elapsed.is_empty() {
+                            self.status.clone()
+                        } else {
+                            format!("{} · {}", self.status, self.elapsed)
+                        };
+                        ui.label(RichText::new(text).color(p.subtext0).size(11.5));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let hint = if cfg!(target_os = "macos") {
+                            "F1 Help · ⌘O Open · ⌘S Export"
+                        } else {
+                            "F1 Help · Ctrl+O Open · Ctrl+S Export"
+                        };
+                        ui.label(RichText::new(hint).color(p.overlay0).size(11.0));
+
+                        if self.results.has_tabular_data() {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("·").color(p.border).size(11.0));
+                            for (i, fmt) in ExportFormat::ALL.iter().rev().enumerate() {
+                                if i > 0 {
+                                    ui.label(RichText::new("·").color(p.overlay0).size(11.0));
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(fmt.label()).color(p.subtext0).size(11.0),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_export_modal(Some(*fmt));
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        let rect = resp.response.rect;
+        ui.painter()
+            .hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.border));
+    }
+
+    // ── Sidebar ──────────────────────────────────────────────────────────────
+
+    fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let frame = Frame::NONE
+            .fill(p.mantle)
+            .inner_margin(Margin::symmetric(12, 12));
+
+        let resp = Panel::left("left_sidebar")
+            .resizable(true)
+            .default_size(SIDEBAR_DEFAULT_WIDTH)
+            .min_size(170.0)
+            .max_size(380.0)
+            .show_separator_line(false)
+            .frame(frame)
+            .show(ui, |ui| {
+                // Quiet table filter input (from editorial light mockup).
+                Frame::NONE
+                    .fill(p.base)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.table_filter)
+                                .id(Id::unique(TABLE_FILTER_ID))
+                                .frame(Frame::NONE)
+                                .desired_width(f32::INFINITY)
+                                .font(FontId::proportional(12.0))
+                                .hint_text("Filter tables…"),
+                        );
+                    });
+
+                ui.add_space(12.0);
+                let total_h = ui.available_height();
+                let schema = self
+                    .tables
+                    .get(self.selected_table)
+                    .and_then(|name| self.schema_cache.get(name))
+                    .cloned();
+                let has_schema = schema.as_ref().is_some_and(|s| !s.is_empty());
+                let tables_h = if has_schema {
+                    (total_h * 0.48).max(90.0)
+                } else {
+                    total_h
+                };
+
+                self.draw_sidebar_tables(ui, p, tables_h);
+
+                if let Some(cols) = schema
+                    && !cols.is_empty()
+                {
+                    ui.add_space(8.0);
+                    let r = ui.available_rect_before_wrap();
+                    ui.painter()
+                        .hline(r.x_range(), r.top(), Stroke::new(1.0, p.border));
+                    ui.add_space(12.0);
+                    draw_sidebar_schema(ui, p, &cols);
+                }
+            });
+
+        let rect = resp.response.rect;
+        ui.painter()
+            .vline(rect.right(), rect.y_range(), Stroke::new(1.0, p.border));
+    }
+
+    fn draw_sidebar_tables(&mut self, ui: &mut egui::Ui, p: Palette, height: f32) {
+        ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+            ui.label(
+                RichText::new("TABLES")
+                    .color(p.overlay0)
+                    .strong()
+                    .size(10.5),
+            );
+            ui.add_space(6.0);
+
+            let needle = self.table_filter.trim().to_ascii_lowercase();
+            let filtered: Vec<(usize, String)> = self
+                .tables
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| {
+                    needle.is_empty() || name.to_ascii_lowercase().contains(&needle)
+                })
+                .map(|(i, name)| (i, name.clone()))
+                .collect();
+
+            ScrollArea::vertical()
+                .id_salt("sidebar_tables_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        let msg = if self.tables.is_empty() {
+                            "No tables"
+                        } else {
+                            "No matches"
+                        };
+                        ui.label(RichText::new(msg).color(p.overlay0).italics().size(12.5));
+                        return;
+                    }
+
+                    let mut clicked_idx = None;
+                    for (global_idx, name) in filtered {
+                        let selected = global_idx == self.selected_table;
+                        let row_w = ui.available_width();
+                        let (row_rect, row_resp) =
+                            ui.allocate_exact_size(vec2(row_w, 28.0), Sense::click());
+
+                        if selected {
+                            ui.painter()
+                                .rect_filled(row_rect, CornerRadius::same(6), p.surface0);
+                            // Crisp 3px left accent indicator bar matching the dark mockup.
+                            let bar = egui::Rect::from_min_max(
+                                pos2(row_rect.left(), row_rect.top() + 5.0),
+                                pos2(row_rect.left() + 3.0, row_rect.bottom() - 5.0),
+                            );
+                            ui.painter()
+                                .rect_filled(bar, CornerRadius::same(2), p.accent1);
+                        } else if row_resp.hovered() {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                CornerRadius::same(6),
+                                p.surface0.gamma_multiply(0.55),
+                            );
+                        }
+
+                        let text_color = if selected { p.text } else { p.subtext1 };
+                        let text_font = FontId::proportional(13.0);
+                        ui.painter().text(
+                            pos2(row_rect.left() + 12.0, row_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &name,
+                            text_font,
+                            text_color,
+                        );
+
+                        if row_resp.clicked() || row_resp.double_clicked() {
+                            clicked_idx = Some(global_idx);
+                        }
+                    }
+
+                    if let Some(idx) = clicked_idx {
+                        self.focus = Focus::Sidebar;
+                        self.selected_table = idx;
+                        self.preview_selected_table();
+                    }
+                });
+        });
+    }
+
+    // ── SQL Editor ───────────────────────────────────────────────────────────
+
+    fn draw_query_panel(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let frame = Frame::NONE
+            .fill(p.base)
+            .inner_margin(Margin::symmetric(16, 12));
+
+        let layout_order = self.settings.get().layout_order;
+        let panel = match layout_order {
+            LayoutOrder::ResultsTop => Panel::bottom("query_panel"),
+            LayoutOrder::QueryTop => Panel::top("query_panel"),
+        };
+
+        let resp = panel
+            .resizable(true)
+            .default_size(148.0)
+            .min_size(100.0)
+            .max_size(360.0)
+            .show_separator_line(false)
+            .frame(frame)
+            .show(ui, |ui| {
+                let editor_h = (ui.available_height() - 34.0).max(48.0);
+                self.draw_sql_editor(ui, p, editor_h);
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let run_label = if cfg!(target_os = "macos") {
+                            "Run ⌘↵"
+                        } else {
+                            "Run Ctrl↵"
+                        };
+                        let can_run = !self.sql_input.trim().is_empty() && !self.busy;
+                        let run_btn = egui::Button::new(
+                            RichText::new(run_label).color(p.run_fg).strong().size(12.5),
+                        )
+                        .fill(if can_run {
+                            p.run_bg
+                        } else {
+                            p.run_bg.gamma_multiply(0.55)
+                        })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(78.0, 28.0));
+
+                        if ui
+                            .add_enabled(can_run, run_btn)
+                            .on_hover_text("Execute query (F5 / ;+Enter)")
+                            .clicked()
+                        {
+                            self.execute_current_input();
+                        }
+
+                        if !self.elapsed.is_empty() {
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&self.elapsed)
+                                            .color(p.subtext0)
+                                            .monospace()
+                                            .size(11.5),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Click to toggle detailed I/O timing")
+                                .clicked()
+                            {
+                                let next = !self.settings.get().show_timing;
+                                self.settings.get_mut().show_timing = next;
+                                self.settings.save();
+                                self.worker.send(DbCommand::SetTiming(next));
+                            }
+                        }
+                    });
+                });
+            });
+
+        let rect = resp.response.rect;
+        let divider_y = match layout_order {
+            LayoutOrder::ResultsTop => rect.top(),
+            LayoutOrder::QueryTop => rect.bottom(),
+        };
+        ui.painter()
+            .hline(rect.x_range(), divider_y, Stroke::new(1.0, p.border));
+        self.query_rect = rect;
+    }
+
+    fn draw_sql_editor(&mut self, ui: &mut egui::Ui, p: Palette, height: f32) {
+        let font_size = self.settings.get().font_size;
+        let font_id = FontId::monospace(font_size);
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+            let job = highlight_sql_job(buf.as_str(), &font_id, p, wrap_width);
+            ui.ctx().fonts_mut(|f| f.layout_job(job))
+        };
+
+        let editor_id = Id::unique(QUERY_EDITOR_ID);
+        let line_count =
+            self.sql_input.lines().count().max(1) + usize::from(self.sql_input.ends_with('\n'));
+        let gutter_text = (1..=line_count)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+            ScrollArea::vertical()
+                .id_salt("query_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.label(
+                            RichText::new(gutter_text)
+                                .font(FontId::monospace(font_size))
+                                .color(p.overlay0),
+                        );
+                        ui.add_space(6.0);
+                        let mut output = TextEdit::multiline(&mut self.sql_input)
+                            .id(editor_id)
+                            .frame(Frame::NONE)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(3)
+                            .font(FontId::monospace(font_size))
+                            .hint_text("Write a SQL query…")
+                            .lock_focus(true)
+                            .layouter(&mut layouter)
+                            .show(ui);
+
+                        if let Some(target_char) = self.pending.cursor_char.take() {
+                            let clamped = target_char.min(self.sql_input.chars().count());
+                            let range = CCursorRange::one(CCursor::new(clamped));
+                            output.state.cursor.set_char_range(Some(range));
+                            output.state.store(ui.ctx(), editor_id);
+                        } else if let Some(range) = output.state.cursor.char_range() {
+                            self.cursor_char = range.primary.index.into();
+                        }
+
+                        if self.pending.focus_query {
+                            self.pending.focus_query = false;
+                            output.response.request_focus();
+                        }
+                        if output.response.has_focus() || output.response.clicked() {
+                            self.focus = Focus::Query;
+                        }
+                        if output.response.changed() {
+                            self.completion = None;
+                            self.history.reset_cursor();
+                        }
+                    });
+                });
+        });
+    }
+
+    // ── Results pane ─────────────────────────────────────────────────────────
+
+    fn draw_results_panel(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let frame = Frame::NONE
+            .fill(p.base)
+            .inner_margin(Margin::symmetric(0, 0));
+
+        let resp = CentralPanel::default().frame(frame).show(ui, |ui| {
+            let row_count = self.results.row_count();
+
+            // Subtle header row (`users · 4 rows` + ghost Export button).
+            Frame::NONE
+                .fill(p.base)
+                .inner_margin(Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let name = self
+                            .tables
+                            .get(self.selected_table)
+                            .map_or("Results", String::as_str);
+                        ui.label(RichText::new(name).color(p.text).strong().size(13.5));
+                        if row_count > 0 {
+                            ui.label(
+                                RichText::new(format!("·  {row_count} rows"))
+                                    .color(p.subtext0)
+                                    .size(12.5),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, "Export", p.subtext0, 12.0)
+                                .on_hover_text("Export results (Ctrl/Cmd+S)")
+                                .clicked()
+                            {
+                                self.open_export_modal(None);
+                            }
+                        });
+                    });
+                });
+
+            let h_rect = ui.available_rect_before_wrap();
+            ui.painter()
+                .hline(h_rect.x_range(), h_rect.top(), Stroke::new(1.0, p.border));
+
+            if let Some(msg) = &self.results.message {
+                let color = if self.results.is_error {
+                    p.error
+                } else {
+                    p.success
+                };
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ScrollArea::both()
+                            .id_salt("results_message_scroll")
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(msg).color(color).monospace().size(13.0));
+                            });
+                    });
+                return;
+            }
+
+            if self.results.is_empty() {
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(16, 18))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Select a table or run a query (end with ; or press F5)")
+                                .color(p.overlay0)
+                                .italics()
+                                .size(13.0),
+                        );
+                    });
+                return;
+            }
+
+            self.draw_results_table(ui, p, row_count);
+        });
+
+        if resp.response.clicked() {
+            self.focus = Focus::Results;
+        }
+    }
+
+    fn draw_results_table(&mut self, ui: &mut egui::Ui, p: Palette, row_count: usize) {
+        let h_skip = self
+            .results_h_scroll
+            .min(self.results.headers.len().saturating_sub(1));
+        let visible_headers = &self.results.headers[h_skip..];
+        let visible_widths = &self.results.column_char_widths[h_skip..];
+        let visible_numeric = &self.results.numeric_columns[h_skip..];
+
+        let mut clicked_row = None;
+        let scroll_row = if self.pending.scroll_to_selected_row {
+            self.pending.scroll_to_selected_row = false;
+            self.selected_row
+        } else {
+            None
+        };
+
+        ScrollArea::horizontal()
+            .id_salt("results_h_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut builder = TableBuilder::new(ui)
+                    .id_salt("results_table")
+                    .striped(false)
+                    .resizable(true)
+                    .sense(Sense::click())
+                    .cell_layout(Layout::left_to_right(Align::Center));
+
+                for &char_w in visible_widths {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "column width heuristic in logical pixels"
+                    )]
+                    let px = (char_w.clamp(4, 48) as f32).mul_add(8.6, 36.0);
+                    builder = builder.column(Column::initial(px).at_least(64.0).clip(true));
+                }
+
+                if let Some(row_idx) = scroll_row {
+                    builder = builder.scroll_to_row(row_idx, None);
+                }
+
+                builder
+                    .header(HEADER_HEIGHT, |mut header| {
+                        for (col_idx, col_name) in visible_headers.iter().enumerate() {
+                            let is_num = visible_numeric.get(col_idx).copied().unwrap_or(false);
+                            header.col(|ui| draw_header_cell(ui, col_name, is_num, p));
+                        }
+                    })
+                    .body(|body| {
+                        body.rows(ROW_HEIGHT, row_count, |mut row| {
+                            let row_idx = row.index();
+                            let is_selected = self.selected_row == Some(row_idx);
+
+                            if let Some(data_row) = self.results.rows.get(row_idx) {
+                                for (col_idx, val) in data_row.iter().skip(h_skip).enumerate() {
+                                    let is_num =
+                                        visible_numeric.get(col_idx).copied().unwrap_or(false);
+                                    let (_, cell_resp) = row.col(|ui| {
+                                        let rect = ui.max_rect();
+                                        if is_selected {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::ZERO,
+                                                p.surface0,
+                                            );
+                                        }
+                                        ui.painter().hline(
+                                            rect.x_range(),
+                                            rect.bottom(),
+                                            Stroke::new(1.0, p.border.gamma_multiply(0.7)),
+                                        );
+                                        let layout = if is_num {
+                                            Layout::right_to_left(Align::Center)
+                                        } else {
+                                            Layout::left_to_right(Align::Center)
+                                        };
+                                        ui.with_layout(layout, |ui| {
+                                            ui.add_space(12.0);
+                                            draw_cell(ui, val, p);
+                                        });
+                                    });
+                                    if cell_resp.clicked() {
+                                        clicked_row = Some(row_idx);
+                                    }
+                                }
+                            }
+                        });
+                    });
+            });
+
+        if let Some(idx) = clicked_row {
+            self.selected_row = Some(idx);
+            self.focus = Focus::Results;
+        }
+    }
+
+    // ── Autocomplete popup ───────────────────────────────────────────────────
+
+    fn draw_completion_popup(&mut self, ctx: &egui::Context) {
+        if self.focus != Focus::Query || self.modal != ModalKind::None {
+            return;
+        }
+        let Some(comp) = &self.completion else {
+            return;
+        };
+        if comp.candidates.is_empty() {
+            return;
+        }
+
+        let p = self.palette;
+        let max_show = MAX_COMPLETION_ITEMS.min(comp.candidates.len());
+        let start = if comp.index >= max_show {
+            comp.index - max_show + 1
+        } else {
+            0
+        };
+        let visible: Vec<(usize, String)> = comp
+            .candidates
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(max_show)
+            .map(|(i, c)| (i, c.clone()))
+            .collect();
+        let active_idx = comp.index;
+
+        let (pos, pivot) = match self.settings.get().layout_order {
+            LayoutOrder::ResultsTop => (
+                pos2(self.query_rect.left() + 40.0, self.query_rect.top() - 6.0),
+                egui::Align2::LEFT_BOTTOM,
+            ),
+            LayoutOrder::QueryTop => (
+                pos2(
+                    self.query_rect.left() + 40.0,
+                    self.query_rect.bottom() + 6.0,
+                ),
+                egui::Align2::LEFT_TOP,
+            ),
+        };
+        let mut chosen = None;
+
+        egui::Area::new(Id::unique("potatodb_completion_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .pivot(pivot)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(p.mantle)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .shadow(modal_shadow(p))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(180.0);
+                        for (global_idx, candidate) in &visible {
+                            let is_active = *global_idx == active_idx;
+                            let btn = egui::Button::new(
+                                RichText::new(candidate)
+                                    .color(if is_active { p.run_fg } else { p.text })
+                                    .monospace()
+                                    .size(12.5),
+                            )
+                            .fill(if is_active {
+                                p.accent2
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(vec2(ui.available_width(), 24.0));
+                            if ui.add(btn).clicked() {
+                                chosen = Some(*global_idx);
+                            }
+                        }
+                    });
+            });
+
+        if let Some(idx) = chosen {
+            self.apply_completion_index(idx);
+        }
+    }
+
+    // ── Modals (command-palette card style from mockup 2) ────────────────────
+
+    fn draw_modals(&mut self, ctx: &egui::Context) {
+        match self.modal {
+            ModalKind::None => {}
+            ModalKind::Help => self.draw_help_modal(ctx),
+            ModalKind::Export => self.draw_export_modal(ctx),
+            ModalKind::OpenDb => self.draw_open_db_modal(ctx),
+            ModalKind::Settings => self.draw_settings_modal(ctx),
+        }
+    }
+
+    fn draw_settings_modal(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let mut changed = false;
+        let mut reset_requested = false;
+        let mut new_theme = self.settings.get().theme;
+        let mut timing_changed = None;
+        let mut close = false;
+
+        let modal = egui::Modal::new(Id::unique("settings_modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(480.0);
+                draw_modal_header(ui, "Settings", p);
+                ui.add_space(14.0);
+
+                changed |= draw_appearance_settings(ui, self.settings.get_mut(), &mut new_theme, p);
+                ui.add_space(14.0);
+                draw_divider(ui, p);
+                ui.add_space(12.0);
+
+                let (query_changed, new_timing) = draw_query_settings(
+                    ui,
+                    self.settings.get_mut(),
+                    &mut self.preview_limit_draft,
+                    p,
+                );
+                changed |= query_changed;
+                timing_changed = new_timing;
+                ui.add_space(14.0);
+                draw_divider(ui, p);
+                ui.add_space(12.0);
+
+                ui.label(
+                    RichText::new("STARTUP")
+                        .color(p.overlay0)
+                        .strong()
+                        .size(10.5),
+                );
+                ui.add_space(6.0);
+                changed |= ui
+                    .checkbox(
+                        &mut self.settings.get_mut().reopen_last_database,
+                        "Reopen last database on launch",
+                    )
+                    .changed();
+
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    if ghost_button(ui, "Reset defaults", p.subtext0, 12.5).clicked() {
+                        reset_requested = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(ui, "Done", p).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if reset_requested {
+            self.settings.reset();
+            let defaults = self.settings.get().clone();
+            self.preview_limit_draft = defaults.preview_limit.to_string();
+            self.export_format = defaults.default_export_format;
+            self.export_path = replace_extension(&self.export_path, defaults.default_export_format);
+            self.apply_theme(ctx, defaults.theme);
+            self.worker.send(DbCommand::SetTiming(defaults.show_timing));
+            self.set_toast("Settings reset to defaults".to_string(), false);
+        } else if changed || new_theme != self.settings.get().theme {
+            if new_theme != self.settings.get().theme {
+                self.apply_theme(ctx, new_theme);
+            }
+            if let Some(enabled) = timing_changed {
+                self.worker.send(DbCommand::SetTiming(enabled));
+            }
+            self.export_format = self.settings.get().default_export_format;
+            self.export_path = replace_extension(&self.export_path, self.export_format);
+            self.settings.save();
+        }
+
+        if close || modal.should_close() {
+            self.modal = ModalKind::None;
+        }
+    }
+
+    fn draw_help_modal(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let modal = egui::Modal::new(Id::unique("help_modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(460.0);
+                draw_modal_header(ui, "Keybindings", p);
+                ui.add_space(12.0);
+
+                let sections: &[(&str, &[(&str, &str)])] = &[
+                    (
+                        "GLOBAL",
+                        &[
+                            ("Tab / Shift+Tab", "Switch focus"),
+                            ("⌘O / Ctrl+O", "Open database"),
+                            ("⌘, / Ctrl+,", "Settings"),
+                            ("⌘B / Ctrl+B", "Toggle sidebar"),
+                            ("⌘S / Ctrl+S", "Export results"),
+                            ("⌘L / Ctrl+L", "Clear results"),
+                            ("F1 / ?", "Toggle help"),
+                            ("⌘Q / Ctrl+Q", "Quit"),
+                        ],
+                    ),
+                    (
+                        "QUERY EDITOR",
+                        &[
+                            ("⌘↵ / Ctrl↵ / F5", "Run query"),
+                            ("; + Enter", "Run query (configurable)"),
+                            ("Tab", "Autocomplete (cycle)"),
+                            ("Up / Down", "History navigation"),
+                            ("Ctrl+U / K / W", "Clear line start / end / all"),
+                            ("Ctrl+D", "Describe selected table"),
+                        ],
+                    ),
+                ];
+
+                for (title, rows) in sections {
+                    ui.label(RichText::new(*title).color(p.overlay0).strong().size(10.5));
+                    ui.add_space(4.0);
+                    egui::Grid::new(*title)
+                        .num_columns(2)
+                        .spacing([28.0, 5.0])
+                        .show(ui, |ui| {
+                            for (key, desc) in *rows {
+                                ui.label(RichText::new(*key).color(p.text).monospace().size(12.0));
+                                ui.label(RichText::new(*desc).color(p.subtext0).size(12.5));
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(10.0);
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "Done", p).clicked() {
+                        self.modal = ModalKind::None;
+                    }
+                });
+            });
+
+        if modal.should_close() {
+            self.modal = ModalKind::None;
+        }
+    }
+
+    fn draw_export_modal(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let modal = egui::Modal::new(Id::unique("export_modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(460.0);
+                draw_modal_header(ui, "Export Results", p);
+                ui.add_space(14.0);
+
+                // Segmented format control matching the Open modal style.
+                let mut next_fmt = self.export_format;
+                segmented_control(
+                    ui,
+                    &ExportFormat::ALL,
+                    &mut next_fmt,
+                    ExportFormat::label,
+                    p,
+                );
+                if next_fmt != self.export_format {
+                    self.export_format = next_fmt;
+                    self.export_path = replace_extension(&self.export_path, next_fmt);
+                }
+
+                ui.add_space(14.0);
+                ui.label(RichText::new("Destination").color(p.subtext0).size(12.0));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    styled_input(
+                        ui,
+                        &mut self.export_path,
+                        Some(EXPORT_PATH_ID),
+                        330.0,
+                        "",
+                        p,
+                    );
+                    if secondary_button(ui, "Browse…", p).clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(&self.export_path)
+                            .add_filter(
+                                self.export_format.label(),
+                                &[self.export_format.extension()],
+                            )
+                            .save_file()
+                    {
+                        self.export_path = path.display().to_string();
+                    }
+                });
+
+                ui.add_space(18.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "Save", p).clicked() {
+                        self.perform_export();
+                    }
+                    if ghost_button(ui, "Cancel", p.subtext0, 13.0).clicked() {
+                        self.modal = ModalKind::None;
+                    }
+                });
+            });
+
+        if modal.should_close() {
+            self.modal = ModalKind::None;
+        }
+    }
+
+    fn draw_open_db_modal(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let mut quick_open: Option<ConnectionConfig> = None;
+
+        let modal = egui::Modal::new(Id::unique("open_db_modal"))
+            .backdrop_color(Color32::from_black_alpha(160))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(500.0);
+                draw_modal_header(ui, "Open Database", p);
+                ui.add_space(14.0);
+
+                // Segmented control: Local Folder | In-Memory | S3 / MinIO.
+                segmented_control(ui, &ALL_MODES, &mut self.open_dialog.mode, mode_label, p);
+
+                ui.add_space(16.0);
+                match self.open_dialog.mode {
+                    ConnectionMode::Local => {
+                        ui.label(RichText::new("Directory").color(p.subtext0).size(12.0));
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            styled_input(
+                                ui,
+                                &mut self.open_dialog.local_path,
+                                None,
+                                380.0,
+                                "./potatodb_data",
+                                p,
+                            );
+                            if secondary_button(ui, "Browse…", p).clicked()
+                                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                            {
+                                self.open_dialog.local_path = folder.display().to_string();
+                            }
+                        });
+                    }
+                    ConnectionMode::InMemory => {
+                        ui.label(
+                            RichText::new("Starts a temporary in-memory session (:memory:).")
+                                .color(p.subtext0)
+                                .size(13.0),
+                        );
+                    }
+                    ConnectionMode::S3 => draw_s3_fields(ui, &mut self.open_dialog, p),
+                }
+
+                if let Some(entry) = draw_recent_databases(ui, self.recent.entries(), p) {
+                    quick_open = Some(ConnectionConfig {
+                        data_dir: entry,
+                        ..ConnectionConfig::default()
+                    });
+                }
+
+                if let Some(err) = &self.open_dialog.error {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(err).color(p.error).size(12.5));
+                }
+
+                ui.add_space(18.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_open = !self.open_dialog.connecting;
+                    let open_btn = egui::Button::new(
+                        RichText::new("Open").color(p.run_fg).strong().size(13.0),
+                    )
+                    .fill(p.run_bg)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(vec2(74.0, 32.0));
+                    if ui.add_enabled(can_open, open_btn).clicked() {
+                        match self.open_dialog.build_config() {
+                            Ok(cfg) => quick_open = Some(cfg),
+                            Err(msg) => self.open_dialog.error = Some(msg),
+                        }
+                    }
+                    if self.open_dialog.connecting {
+                        ui.spinner();
+                    }
+                    if ghost_button(ui, "Cancel", p.subtext0, 13.0).clicked() {
+                        self.modal = ModalKind::None;
+                    }
+                });
+            });
+
+        if let Some(cfg) = quick_open {
+            self.open_config(cfg);
+        } else if modal.should_close() {
+            self.modal = ModalKind::None;
+        }
+    }
+}
+
+impl eframe::App for PotatoApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain_worker_events();
+        self.tick_toast(&ctx);
+        self.handle_shortcuts(&ctx);
+
+        let show_sidebar =
+            self.settings.get().sidebar_visible && ui.available_width() >= SIDEBAR_HIDE_WIDTH;
+
+        self.draw_title_bar(ui);
+        self.draw_status_bar(ui);
+        if show_sidebar {
+            self.draw_sidebar(ui);
+        }
+        self.draw_query_panel(ui);
+        self.draw_results_panel(ui);
+
+        self.draw_completion_popup(&ctx);
+        self.draw_modals(&ctx);
+    }
+}
+
+// ── Rendering helpers ────────────────────────────────────────────────────────
+
+const ALL_MODES: [ConnectionMode; 3] = [
+    ConnectionMode::Local,
+    ConnectionMode::InMemory,
+    ConnectionMode::S3,
+];
+
+const fn mode_label(mode: ConnectionMode) -> &'static str {
+    match mode {
+        ConnectionMode::Local => "Local Folder",
+        ConnectionMode::InMemory => "In-Memory",
+        ConnectionMode::S3 => "S3 / MinIO",
+    }
+}
+
+const fn modal_shadow(p: Palette) -> Shadow {
+    Shadow {
+        offset: [0, 12],
+        blur: 32,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.is_light { 45 } else { 140 }),
+    }
+}
+
+fn modal_frame(p: Palette) -> Frame {
+    Frame::NONE
+        .fill(p.mantle)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(modal_shadow(p))
+        .inner_margin(Margin::same(22))
+}
+
+fn draw_modal_header(ui: &mut egui::Ui, title: &str, p: Palette) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).color(p.text).strong().size(17.5));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            Frame::NONE
+                .fill(p.surface0)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Esc")
+                            .color(p.subtext0)
+                            .monospace()
+                            .size(11.0),
+                    );
+                });
+        });
+    });
+}
+
+fn segmented_control<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    items: &[T],
+    selected: &mut T,
+    label_fn: fn(T) -> &'static str,
+    p: Palette,
+) {
+    Frame::NONE
+        .fill(p.crust)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            let count = items.len();
+            #[expect(clippy::cast_precision_loss, reason = "segmented control has 3 items")]
+            let item_w = (4.0f32.mul_add(-(count.saturating_sub(1) as f32), ui.available_width())
+                / count.max(1) as f32)
+                .max(60.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for &item in items {
+                    let active = *selected == item;
+                    let btn = egui::Button::new(
+                        RichText::new(label_fn(item))
+                            .color(if active { p.text } else { p.subtext0 })
+                            .size(12.5),
+                    )
+                    .fill(if active {
+                        if p.is_light { p.base } else { p.surface1 }
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(item_w, 28.0));
+                    if ui.add(btn).clicked() {
+                        *selected = item;
+                    }
+                }
+            });
+        });
+}
+
+fn styled_input(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    id: Option<&str>,
+    width: f32,
+    hint: &str,
+    p: Palette,
+) {
+    Frame::NONE
+        .fill(p.base)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            let mut edit = TextEdit::singleline(value)
+                .frame(Frame::NONE)
+                .desired_width(width - 20.0)
+                .font(FontId::monospace(12.5))
+                .hint_text(hint);
+            if let Some(id_str) = id {
+                edit = edit.id(Id::unique(id_str));
+            }
+            ui.add(edit);
+        });
+}
+
+fn ghost_button(ui: &mut egui::Ui, label: &str, color: Color32, size: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(color).size(size))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(6)),
+    )
+}
+
+fn secondary_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(p.text).size(12.5))
+            .fill(p.surface0)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(76.0, 31.0)),
+    )
+}
+
+fn primary_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(p.run_fg).strong().size(13.0))
+            .fill(p.run_bg)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(74.0, 32.0)),
+    )
+}
+
+fn draw_sidebar_schema(ui: &mut egui::Ui, p: Palette, cols: &[(String, String)]) {
+    ui.label(
+        RichText::new("SCHEMA")
+            .color(p.overlay0)
+            .strong()
+            .size(10.5),
+    );
+    ui.add_space(6.0);
+
+    ScrollArea::vertical()
+        .id_salt("sidebar_schema_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (col_name, dtype) in cols {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(col_name).color(p.text).monospace().size(12.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(dtype.to_ascii_uppercase())
+                                .color(p.overlay0)
+                                .monospace()
+                                .size(10.5),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+            }
+        });
+}
+
+fn draw_s3_fields(ui: &mut egui::Ui, dialog: &mut OpenDbDialog, p: Palette) {
+    egui::Grid::new("s3_conn_grid")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            ui.label(RichText::new("S3 URL").color(p.subtext0).size(12.0));
+            styled_input(ui, &mut dialog.s3_url, None, 380.0, "s3://bucket/prefix", p);
+            ui.end_row();
+
+            ui.label(RichText::new("Endpoint").color(p.subtext0).size(12.0));
+            styled_input(
+                ui,
+                &mut dialog.s3_endpoint,
+                None,
+                380.0,
+                "http://localhost:9000 (optional)",
+                p,
+            );
+            ui.end_row();
+
+            ui.label(RichText::new("Region").color(p.subtext0).size(12.0));
+            styled_input(ui, &mut dialog.s3_region, None, 180.0, "us-east-1", p);
+            ui.end_row();
+
+            ui.label(RichText::new("WAL Dir").color(p.subtext0).size(12.0));
+            ui.horizontal(|ui| {
+                styled_input(
+                    ui,
+                    &mut dialog.wal_dir,
+                    None,
+                    290.0,
+                    "optional local directory",
+                    p,
+                );
+                if secondary_button(ui, "Browse…", p).clicked()
+                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                {
+                    dialog.wal_dir = folder.display().to_string();
+                }
+            });
+            ui.end_row();
+
+            ui.label("");
+            ui.checkbox(&mut dialog.s3_allow_http, "Allow plain HTTP");
+            ui.end_row();
+        });
+}
+
+fn draw_header_cell(ui: &mut egui::Ui, col_name: &str, is_num: bool, p: Palette) {
+    let rect = ui.max_rect();
+    if p.is_light {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, p.mantle);
+    }
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.border));
+    let layout = if is_num {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    ui.with_layout(layout, |ui| {
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(col_name)
+                .color(p.subtext0)
+                .monospace()
+                .size(11.5),
+        );
+    });
+}
+
+fn draw_recent_databases(ui: &mut egui::Ui, entries: &[String], p: Palette) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    ui.add_space(16.0);
+    let r = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(r.x_range(), r.top(), Stroke::new(1.0, p.border));
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new("RECENT")
+            .color(p.overlay0)
+            .strong()
+            .size(10.5),
+    );
+    ui.add_space(6.0);
+
+    let mut chosen = None;
+    for entry in entries.iter().take(5) {
+        let name = display_name(entry);
+        let sub = display_subtitle(entry);
+        let (row_rect, row_resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+        if row_resp.hovered() {
+            ui.painter()
+                .rect_filled(row_rect, CornerRadius::same(6), p.surface0);
+        }
+        let is_mem = entry == ":memory:";
+        let icon = if is_mem { "◌" } else { "□" };
+        ui.painter().text(
+            pos2(row_rect.left() + 8.0, row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            icon,
+            FontId::proportional(13.0),
+            p.subtext0,
+        );
+        ui.painter().text(
+            pos2(row_rect.left() + 28.0, row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &name,
+            FontId::proportional(13.0),
+            p.text,
+        );
+        ui.painter().text(
+            pos2(row_rect.right() - 8.0, row_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            &sub,
+            FontId::monospace(11.5),
+            if is_mem { p.overlay0 } else { p.accent1 },
+        );
+        if row_resp.clicked() {
+            chosen = Some(entry.clone());
+        }
+    }
+    chosen
+}
+
+fn draw_divider(ui: &egui::Ui, p: Palette) {
+    let r = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(r.x_range(), r.top(), Stroke::new(1.0, p.border));
+}
+
+const fn theme_short_label(theme: ThemeChoice) -> &'static str {
+    match theme {
+        ThemeChoice::Potato => "Potato",
+        ThemeChoice::CatppuccinMocha => "Catppuccin",
+        ThemeChoice::EditorialLight => "Light",
+    }
+}
+
+const ALL_THEMES: [ThemeChoice; 3] = [
+    ThemeChoice::Potato,
+    ThemeChoice::CatppuccinMocha,
+    ThemeChoice::EditorialLight,
+];
+
+const ALL_LAYOUTS: [LayoutOrder; 2] = [LayoutOrder::ResultsTop, LayoutOrder::QueryTop];
+
+fn draw_appearance_settings(
+    ui: &mut egui::Ui,
+    settings: &mut crate::settings::AppSettings,
+    new_theme: &mut ThemeChoice,
+    p: Palette,
+) -> bool {
+    let mut changed = false;
+    ui.label(
+        RichText::new("APPEARANCE")
+            .color(p.overlay0)
+            .strong()
+            .size(10.5),
+    );
+    ui.add_space(6.0);
+
+    ui.label(RichText::new("Theme").color(p.subtext0).size(12.0));
+    ui.add_space(3.0);
+    segmented_control(ui, &ALL_THEMES, new_theme, theme_short_label, p);
+    ui.add_space(8.0);
+
+    ui.label(RichText::new("SQL position").color(p.subtext0).size(12.0));
+    ui.add_space(3.0);
+    let prev_layout = settings.layout_order;
+    segmented_control(
+        ui,
+        &ALL_LAYOUTS,
+        &mut settings.layout_order,
+        LayoutOrder::label,
+        p,
+    );
+    changed |= settings.layout_order != prev_layout;
+    ui.add_space(8.0);
+
+    ui.horizontal(|ui| {
+        changed |= ui
+            .checkbox(&mut settings.sidebar_visible, "Show sidebar")
+            .changed();
+        ui.add_space(24.0);
+        ui.label(RichText::new("Editor font").color(p.subtext0).size(12.0));
+        if secondary_button_compact(ui, "−", p).clicked() {
+            settings.font_size = (settings.font_size - 0.5).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            changed = true;
+        }
+        ui.label(
+            RichText::new(format!("{:.1} px", settings.font_size))
+                .color(p.text)
+                .monospace()
+                .size(12.0),
+        );
+        if secondary_button_compact(ui, "+", p).clicked() {
+            settings.font_size = (settings.font_size + 0.5).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn draw_query_settings(
+    ui: &mut egui::Ui,
+    settings: &mut crate::settings::AppSettings,
+    preview_limit_draft: &mut String,
+    p: Palette,
+) -> (bool, Option<bool>) {
+    let mut changed = false;
+    let mut timing_changed = None;
+    ui.label(
+        RichText::new("QUERY & DATA")
+            .color(p.overlay0)
+            .strong()
+            .size(10.5),
+    );
+    ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Preview row limit")
+                .color(p.subtext0)
+                .size(12.0),
+        );
+        styled_input(ui, preview_limit_draft, None, 96.0, "100", p);
+        if let Ok(parsed) = preview_limit_draft.trim().parse::<usize>() {
+            let clamped = parsed.clamp(MIN_PREVIEW_LIMIT, MAX_PREVIEW_LIMIT);
+            if clamped != settings.preview_limit {
+                settings.preview_limit = clamped;
+                changed = true;
+            }
+        }
+        for preset in [100usize, 500, 1000] {
+            if ghost_button(ui, &preset.to_string(), p.subtext0, 11.5).clicked() {
+                settings.preview_limit = preset;
+                *preview_limit_draft = preset.to_string();
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(6.0);
+
+    if ui
+        .checkbox(
+            &mut settings.show_timing,
+            "Show detailed I/O timing (files & bytes scanned)",
+        )
+        .changed()
+    {
+        timing_changed = Some(settings.show_timing);
+        changed = true;
+    }
+
+    changed |= ui
+        .checkbox(
+            &mut settings.execute_on_semicolon_enter,
+            "Run query when pressing Enter after ';'",
+        )
+        .changed();
+
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Default export format")
+            .color(p.subtext0)
+            .size(12.0),
+    );
+    ui.add_space(3.0);
+    let prev_fmt = settings.default_export_format;
+    segmented_control(
+        ui,
+        &ExportFormat::ALL,
+        &mut settings.default_export_format,
+        ExportFormat::label,
+        p,
+    );
+    changed |= settings.default_export_format != prev_fmt;
+
+    (changed, timing_changed)
+}
+
+fn secondary_button_compact(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(p.text).size(13.0))
+            .fill(p.surface0)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(vec2(26.0, 24.0)),
+    )
+}
+
+fn draw_cell(ui: &mut egui::Ui, value: &str, p: Palette) {
+    match classify_cell(value) {
+        CellKind::Null => {
+            ui.label(
+                RichText::new(value)
+                    .color(p.overlay0)
+                    .italics()
+                    .monospace()
+                    .size(12.5),
+            );
+        }
+        CellKind::Bool if p.is_light => {
+            Frame::NONE
+                .fill(p.success_pill_bg)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(value).color(p.success).monospace().size(11.5));
+                });
+        }
+        CellKind::Bool => {
+            ui.label(RichText::new(value).color(p.success).monospace().size(12.5));
+        }
+        CellKind::Number => {
+            ui.label(RichText::new(value).color(p.number).monospace().size(12.5));
+        }
+        CellKind::Text => {
+            ui.label(RichText::new(value).color(p.text).monospace().size(12.5));
+        }
+    }
+}
+
+fn apply_completion_slice(text: &mut String, comp: &mut Completion, replacement: &str) {
+    let start = comp.start_byte.min(text.len());
+    let end = comp.end_byte.min(text.len()).max(start);
+    text.replace_range(start..end, replacement);
+    comp.end_byte = start + replacement.len();
+}
