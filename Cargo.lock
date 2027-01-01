@@ -5669,6 +5669,7 @@ dependencies = [
  "egui_extras",
  "potatodb-engine",
  "rfd",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

@@ -20,6 +20,9 @@ use crate::fonts::install_fonts;
 use crate::history::{History, HistoryStep};
 use crate::recent::{RecentDatabases, display_name, display_subtitle};
 use crate::results::{CellKind, QueryResults, classify_cell};
+use crate::settings::{
+    LayoutOrder, MAX_FONT_SIZE, MAX_PREVIEW_LIMIT, MIN_FONT_SIZE, MIN_PREVIEW_LIMIT, SettingsStore,
+};
 use crate::sql::{highlight_sql_job, should_execute_on_enter, strip_sql_comments};
 use crate::theme::{Palette, ThemeChoice, apply_palette};
 use crate::worker::{DbCommand, DbEvent, DbHandle};
@@ -61,35 +64,12 @@ impl Focus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LayoutOrder {
-    /// Results grid above, SQL editor below (default, warm dark mockup).
-    ResultsTop,
-    /// SQL editor above, results grid below (editorial light mockup).
-    QueryTop,
-}
-
-impl LayoutOrder {
-    const fn toggle(self) -> Self {
-        match self {
-            Self::ResultsTop => Self::QueryTop,
-            Self::QueryTop => Self::ResultsTop,
-        }
-    }
-
-    const fn glyph(self) -> &'static str {
-        match self {
-            Self::ResultsTop => "⊟",
-            Self::QueryTop => "⊞",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalKind {
     None,
     Help,
     Export,
     OpenDb,
+    Settings,
 }
 
 #[derive(Default)]
@@ -189,8 +169,7 @@ fn non_empty_opt(s: &str) -> Option<String> {
 pub struct PotatoApp {
     worker: DbHandle,
     focus: Focus,
-    layout_order: LayoutOrder,
-    sidebar_visible: bool,
+    settings: SettingsStore,
     table_filter: String,
     sql_input: String,
     cursor_char: usize,
@@ -203,43 +182,70 @@ pub struct PotatoApp {
     status: String,
     elapsed: String,
     busy: bool,
-    show_timing: bool,
     tables: Vec<String>,
     selected_table: usize,
     schema_cache: HashMap<String, Vec<(String, String)>>,
     data_url: String,
-    theme_choice: ThemeChoice,
     palette: Palette,
     modal: ModalKind,
     toast: Option<Toast>,
     export_path: String,
     export_format: ExportFormat,
+    preview_limit_draft: String,
     open_dialog: OpenDbDialog,
     completion: Option<Completion>,
     query_rect: egui::Rect,
 }
 
 impl PotatoApp {
-    /// Creates the GUI application and starts connecting to `initial_config`.
+    /// Creates the GUI application, loads persistent settings, and opens the initial database.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        initial_config: ConnectionConfig,
-        theme_choice: ThemeChoice,
+        connection_override: Option<ConnectionConfig>,
+        theme_override: Option<ThemeChoice>,
     ) -> Result<Self, Error> {
-        let palette = Palette::from_choice(theme_choice);
+        let mut settings = SettingsStore::load_default();
+        let recent = RecentDatabases::load_default();
+
+        if let Some(theme) = theme_override {
+            settings.get_mut().theme = theme;
+        }
+        let active_theme = settings.get().theme;
+        let palette = Palette::from_choice(active_theme);
         install_fonts(&cc.egui_ctx);
         apply_palette(&cc.egui_ctx, palette);
 
+        let initial_config = connection_override.unwrap_or_else(|| {
+            if settings.get().reopen_last_database
+                && let Some(last) = recent.entries().first()
+            {
+                ConnectionConfig {
+                    data_dir: last.clone(),
+                    ..ConnectionConfig::default()
+                }
+            } else {
+                ConnectionConfig::default()
+            }
+        });
+
+        let preview_limit = settings.get().preview_limit;
+        let default_export_format = settings.get().default_export_format;
+        let export_path = replace_extension("results.csv", default_export_format);
+        let preview_limit_draft = preview_limit.to_string();
+
         let worker = DbHandle::spawn(cc.egui_ctx.clone())?;
+        worker.send(DbCommand::SetTiming(settings.get().show_timing));
         let data_url = initial_config.data_dir.clone();
         let open_dialog = OpenDbDialog::from_config(&initial_config);
-        worker.send(DbCommand::Open(initial_config));
+        worker.send(DbCommand::Open {
+            config: initial_config,
+            preview_limit,
+        });
 
         Ok(Self {
             worker,
             focus: Focus::Query,
-            layout_order: LayoutOrder::ResultsTop,
-            sidebar_visible: true,
+            settings,
             table_filter: String::new(),
             sql_input: String::new(),
             cursor_char: 0,
@@ -251,21 +257,20 @@ impl PotatoApp {
             selected_row: None,
             results_h_scroll: 0,
             history: History::load_default(),
-            recent: RecentDatabases::load_default(),
+            recent,
             status: "Opening database…".to_string(),
             elapsed: String::new(),
             busy: true,
-            show_timing: false,
             tables: Vec::new(),
             selected_table: 0,
             schema_cache: HashMap::new(),
             data_url,
-            theme_choice,
             palette,
             modal: ModalKind::None,
             toast: None,
-            export_path: "results.csv".to_string(),
-            export_format: ExportFormat::Csv,
+            export_path,
+            export_format: default_export_format,
+            preview_limit_draft,
             open_dialog,
             completion: None,
             query_rect: egui::Rect::NOTHING,
@@ -292,8 +297,14 @@ impl PotatoApp {
     }
 
     fn cycle_theme(&mut self, ctx: &egui::Context) {
-        self.theme_choice = self.theme_choice.next();
-        self.palette = Palette::from_choice(self.theme_choice);
+        let next = self.settings.get().theme.next();
+        self.apply_theme(ctx, next);
+        self.settings.save();
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context, theme: ThemeChoice) {
+        self.settings.get_mut().theme = theme;
+        self.palette = Palette::from_choice(theme);
         apply_palette(ctx, self.palette);
     }
 
@@ -326,9 +337,6 @@ impl PotatoApp {
                     columns,
                 } => {
                     self.schema_cache.insert(table_name, columns);
-                }
-                DbEvent::TimingChanged { enabled } => {
-                    self.show_timing = enabled;
                 }
             }
         }
@@ -411,13 +419,16 @@ impl PotatoApp {
         self.open_dialog.connecting = true;
         self.busy = true;
         self.status = format!("Opening {}…", display_name(&cfg.data_dir));
-        self.worker.send(DbCommand::Open(cfg));
+        let preview_limit = self.settings.get().preview_limit;
+        self.worker.send(DbCommand::Open {
+            config: cfg,
+            preview_limit,
+        });
     }
 
     fn execute_current_input(&mut self) {
         let raw = self.sql_input.clone();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.trim().is_empty() {
             return;
         }
         self.history.push(&raw);
@@ -426,10 +437,6 @@ impl PotatoApp {
         self.pending.cursor_char = Some(0);
         self.completion = None;
 
-        if trimmed.starts_with('\\') {
-            self.dispatch_execute(trimmed.to_string());
-            return;
-        }
         let sql = strip_sql_comments(&raw);
         if !sql.is_empty() {
             self.dispatch_execute(sql);
@@ -446,7 +453,8 @@ impl PotatoApp {
         if let Some(name) = self.tables.get(self.selected_table).cloned() {
             self.busy = true;
             self.status = "Loading…".to_string();
-            self.worker.send(DbCommand::PreviewTable(name));
+            let limit = self.settings.get().preview_limit;
+            self.worker.send(DbCommand::PreviewTable { name, limit });
         }
     }
 
@@ -578,7 +586,7 @@ impl PotatoApp {
                 }
                 return;
             }
-            ModalKind::OpenDb => {
+            ModalKind::OpenDb | ModalKind::Settings => {
                 if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                     self.modal = ModalKind::None;
                 }
@@ -601,8 +609,14 @@ impl PotatoApp {
             self.modal = ModalKind::Help;
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            self.preview_limit_draft = self.settings.get().preview_limit.to_string();
+            self.modal = ModalKind::Settings;
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
-            self.sidebar_visible = !self.sidebar_visible;
+            self.settings.get_mut().sidebar_visible = !self.settings.get().sidebar_visible;
+            self.settings.save();
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
@@ -666,7 +680,8 @@ impl PotatoApp {
             return;
         }
 
-        if should_execute_on_enter(&self.sql_input)
+        if self.settings.get().execute_on_semicolon_enter
+            && should_execute_on_enter(&self.sql_input)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
         {
             self.execute_current_input();
@@ -860,41 +875,7 @@ impl PotatoApp {
                         ui.spinner();
                     }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ghost_button(ui, "?", p.subtext0, 14.0)
-                            .on_hover_text("Keybindings (F1)")
-                            .clicked()
-                        {
-                            self.modal = ModalKind::Help;
-                        }
-                        if ghost_button(ui, self.theme_choice.glyph(), p.subtext0, 14.0)
-                            .on_hover_text(format!("Theme: {} (click to cycle)", p.name))
-                            .clicked()
-                        {
-                            let ctx = ui.ctx().clone();
-                            self.cycle_theme(&ctx);
-                        }
-                        if ghost_button(ui, self.layout_order.glyph(), p.subtext0, 13.5)
-                            .on_hover_text("Toggle SQL position (top / bottom)")
-                            .clicked()
-                        {
-                            self.layout_order = self.layout_order.toggle();
-                        }
-                        if ghost_button(ui, "◫", p.subtext0, 14.0)
-                            .on_hover_text("Toggle sidebar (Ctrl/Cmd+B)")
-                            .clicked()
-                        {
-                            self.sidebar_visible = !self.sidebar_visible;
-                        }
-                        ui.add_space(2.0);
-                        if ghost_button(ui, "Open", p.subtext1, 12.5)
-                            .on_hover_text("Open database (Ctrl/Cmd+O)")
-                            .clicked()
-                        {
-                            self.open_dialog.error = None;
-                            self.modal = ModalKind::OpenDb;
-                        }
-                    });
+                    self.draw_title_bar_actions(ui);
                 });
             });
 
@@ -910,6 +891,59 @@ impl PotatoApp {
         if drag_resp.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
+    }
+
+    fn draw_title_bar_actions(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ghost_button(ui, "?", p.subtext0, 14.0)
+                .on_hover_text("Keybindings (F1)")
+                .clicked()
+            {
+                self.modal = ModalKind::Help;
+            }
+            if ghost_button(ui, "⚙", p.subtext0, 14.0)
+                .on_hover_text("Settings (Ctrl/Cmd+,)")
+                .clicked()
+            {
+                self.preview_limit_draft = self.settings.get().preview_limit.to_string();
+                self.modal = ModalKind::Settings;
+            }
+            if ghost_button(ui, self.settings.get().theme.glyph(), p.subtext0, 14.0)
+                .on_hover_text(format!("Theme: {} (click to cycle)", p.name))
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.cycle_theme(&ctx);
+            }
+            if ghost_button(
+                ui,
+                self.settings.get().layout_order.glyph(),
+                p.subtext0,
+                13.5,
+            )
+            .on_hover_text("Toggle SQL position (top / bottom)")
+            .clicked()
+            {
+                self.settings.get_mut().layout_order = self.settings.get().layout_order.toggle();
+                self.settings.save();
+            }
+            if ghost_button(ui, "◫", p.subtext0, 14.0)
+                .on_hover_text("Toggle sidebar (Ctrl/Cmd+B)")
+                .clicked()
+            {
+                self.settings.get_mut().sidebar_visible = !self.settings.get().sidebar_visible;
+                self.settings.save();
+            }
+            ui.add_space(2.0);
+            if ghost_button(ui, "Open", p.subtext1, 12.5)
+                .on_hover_text("Open database (Ctrl/Cmd+O)")
+                .clicked()
+            {
+                self.open_dialog.error = None;
+                self.modal = ModalKind::OpenDb;
+            }
+        });
     }
 
     // ── Status bar ───────────────────────────────────────────────────────────
@@ -1133,7 +1167,8 @@ impl PotatoApp {
             .fill(p.base)
             .inner_margin(Margin::symmetric(16, 12));
 
-        let panel = match self.layout_order {
+        let layout_order = self.settings.get().layout_order;
+        let panel = match layout_order {
             LayoutOrder::ResultsTop => Panel::bottom("query_panel"),
             LayoutOrder::QueryTop => Panel::top("query_panel"),
         };
@@ -1190,10 +1225,13 @@ impl PotatoApp {
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text("Click to toggle detailed I/O timing (\\timing)")
+                                .on_hover_text("Click to toggle detailed I/O timing")
                                 .clicked()
                             {
-                                self.worker.send(DbCommand::ToggleTiming);
+                                let next = !self.settings.get().show_timing;
+                                self.settings.get_mut().show_timing = next;
+                                self.settings.save();
+                                self.worker.send(DbCommand::SetTiming(next));
                             }
                         }
                     });
@@ -1201,7 +1239,7 @@ impl PotatoApp {
             });
 
         let rect = resp.response.rect;
-        let divider_y = match self.layout_order {
+        let divider_y = match layout_order {
             LayoutOrder::ResultsTop => rect.top(),
             LayoutOrder::QueryTop => rect.bottom(),
         };
@@ -1211,7 +1249,8 @@ impl PotatoApp {
     }
 
     fn draw_sql_editor(&mut self, ui: &mut egui::Ui, p: Palette, height: f32) {
-        let font_id = FontId::monospace(13.5);
+        let font_size = self.settings.get().font_size;
+        let font_id = FontId::monospace(font_size);
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
             let job = highlight_sql_job(buf.as_str(), &font_id, p, wrap_width);
             ui.ctx().fonts_mut(|f| f.layout_job(job))
@@ -1233,7 +1272,7 @@ impl PotatoApp {
                     ui.horizontal_top(|ui| {
                         ui.label(
                             RichText::new(gutter_text)
-                                .font(FontId::monospace(13.5))
+                                .font(FontId::monospace(font_size))
                                 .color(p.overlay0),
                         );
                         ui.add_space(6.0);
@@ -1242,7 +1281,7 @@ impl PotatoApp {
                             .frame(Frame::NONE)
                             .desired_width(f32::INFINITY)
                             .desired_rows(3)
-                            .font(FontId::monospace(13.5))
+                            .font(FontId::monospace(font_size))
                             .hint_text("Write a SQL query…")
                             .lock_focus(true)
                             .layouter(&mut layouter)
@@ -1482,7 +1521,7 @@ impl PotatoApp {
             .collect();
         let active_idx = comp.index;
 
-        let (pos, pivot) = match self.layout_order {
+        let (pos, pivot) = match self.settings.get().layout_order {
             LayoutOrder::ResultsTop => (
                 pos2(self.query_rect.left() + 40.0, self.query_rect.top() - 6.0),
                 egui::Align2::LEFT_BOTTOM,
@@ -1546,6 +1585,93 @@ impl PotatoApp {
             ModalKind::Help => self.draw_help_modal(ctx),
             ModalKind::Export => self.draw_export_modal(ctx),
             ModalKind::OpenDb => self.draw_open_db_modal(ctx),
+            ModalKind::Settings => self.draw_settings_modal(ctx),
+        }
+    }
+
+    fn draw_settings_modal(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let mut changed = false;
+        let mut reset_requested = false;
+        let mut new_theme = self.settings.get().theme;
+        let mut timing_changed = None;
+        let mut close = false;
+
+        let modal = egui::Modal::new(Id::unique("settings_modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(480.0);
+                draw_modal_header(ui, "Settings", p);
+                ui.add_space(14.0);
+
+                changed |= draw_appearance_settings(ui, self.settings.get_mut(), &mut new_theme, p);
+                ui.add_space(14.0);
+                draw_divider(ui, p);
+                ui.add_space(12.0);
+
+                let (query_changed, new_timing) = draw_query_settings(
+                    ui,
+                    self.settings.get_mut(),
+                    &mut self.preview_limit_draft,
+                    p,
+                );
+                changed |= query_changed;
+                timing_changed = new_timing;
+                ui.add_space(14.0);
+                draw_divider(ui, p);
+                ui.add_space(12.0);
+
+                ui.label(
+                    RichText::new("STARTUP")
+                        .color(p.overlay0)
+                        .strong()
+                        .size(10.5),
+                );
+                ui.add_space(6.0);
+                changed |= ui
+                    .checkbox(
+                        &mut self.settings.get_mut().reopen_last_database,
+                        "Reopen last database on launch",
+                    )
+                    .changed();
+
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    if ghost_button(ui, "Reset defaults", p.subtext0, 12.5).clicked() {
+                        reset_requested = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(ui, "Done", p).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if reset_requested {
+            self.settings.reset();
+            let defaults = self.settings.get().clone();
+            self.preview_limit_draft = defaults.preview_limit.to_string();
+            self.export_format = defaults.default_export_format;
+            self.export_path = replace_extension(&self.export_path, defaults.default_export_format);
+            self.apply_theme(ctx, defaults.theme);
+            self.worker.send(DbCommand::SetTiming(defaults.show_timing));
+            self.set_toast("Settings reset to defaults".to_string(), false);
+        } else if changed || new_theme != self.settings.get().theme {
+            if new_theme != self.settings.get().theme {
+                self.apply_theme(ctx, new_theme);
+            }
+            if let Some(enabled) = timing_changed {
+                self.worker.send(DbCommand::SetTiming(enabled));
+            }
+            self.export_format = self.settings.get().default_export_format;
+            self.export_path = replace_extension(&self.export_path, self.export_format);
+            self.settings.save();
+        }
+
+        if close || modal.should_close() {
+            self.modal = ModalKind::None;
         }
     }
 
@@ -1565,6 +1691,7 @@ impl PotatoApp {
                         &[
                             ("Tab / Shift+Tab", "Switch focus"),
                             ("⌘O / Ctrl+O", "Open database"),
+                            ("⌘, / Ctrl+,", "Settings"),
                             ("⌘B / Ctrl+B", "Toggle sidebar"),
                             ("⌘S / Ctrl+S", "Export results"),
                             ("⌘L / Ctrl+L", "Clear results"),
@@ -1576,19 +1703,11 @@ impl PotatoApp {
                         "QUERY EDITOR",
                         &[
                             ("⌘↵ / Ctrl↵ / F5", "Run query"),
-                            ("; + Enter", "Run query"),
+                            ("; + Enter", "Run query (configurable)"),
                             ("Tab", "Autocomplete (cycle)"),
                             ("Up / Down", "History navigation"),
                             ("Ctrl+U / K / W", "Clear line start / end / all"),
                             ("Ctrl+D", "Describe selected table"),
-                        ],
-                    ),
-                    (
-                        "META-COMMANDS",
-                        &[
-                            ("\\dt \\dv \\di \\ds \\df \\du", "List catalog objects"),
-                            ("\\d <table>", "Describe table"),
-                            ("\\timing", "Toggle query I/O metrics"),
                         ],
                     ),
                 ];
@@ -1784,7 +1903,8 @@ impl eframe::App for PotatoApp {
         self.tick_toast(&ctx);
         self.handle_shortcuts(&ctx);
 
-        let show_sidebar = self.sidebar_visible && ui.available_width() >= SIDEBAR_HIDE_WIDTH;
+        let show_sidebar =
+            self.settings.get().sidebar_visible && ui.available_width() >= SIDEBAR_HIDE_WIDTH;
 
         self.draw_title_bar(ui);
         self.draw_status_bar(ui);
@@ -2108,6 +2228,173 @@ fn draw_recent_databases(ui: &mut egui::Ui, entries: &[String], p: Palette) -> O
         }
     }
     chosen
+}
+
+fn draw_divider(ui: &egui::Ui, p: Palette) {
+    let r = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(r.x_range(), r.top(), Stroke::new(1.0, p.border));
+}
+
+const fn theme_short_label(theme: ThemeChoice) -> &'static str {
+    match theme {
+        ThemeChoice::Potato => "Potato",
+        ThemeChoice::CatppuccinMocha => "Catppuccin",
+        ThemeChoice::EditorialLight => "Light",
+    }
+}
+
+const ALL_THEMES: [ThemeChoice; 3] = [
+    ThemeChoice::Potato,
+    ThemeChoice::CatppuccinMocha,
+    ThemeChoice::EditorialLight,
+];
+
+const ALL_LAYOUTS: [LayoutOrder; 2] = [LayoutOrder::ResultsTop, LayoutOrder::QueryTop];
+
+fn draw_appearance_settings(
+    ui: &mut egui::Ui,
+    settings: &mut crate::settings::AppSettings,
+    new_theme: &mut ThemeChoice,
+    p: Palette,
+) -> bool {
+    let mut changed = false;
+    ui.label(
+        RichText::new("APPEARANCE")
+            .color(p.overlay0)
+            .strong()
+            .size(10.5),
+    );
+    ui.add_space(6.0);
+
+    ui.label(RichText::new("Theme").color(p.subtext0).size(12.0));
+    ui.add_space(3.0);
+    segmented_control(ui, &ALL_THEMES, new_theme, theme_short_label, p);
+    ui.add_space(8.0);
+
+    ui.label(RichText::new("SQL position").color(p.subtext0).size(12.0));
+    ui.add_space(3.0);
+    let prev_layout = settings.layout_order;
+    segmented_control(
+        ui,
+        &ALL_LAYOUTS,
+        &mut settings.layout_order,
+        LayoutOrder::label,
+        p,
+    );
+    changed |= settings.layout_order != prev_layout;
+    ui.add_space(8.0);
+
+    ui.horizontal(|ui| {
+        changed |= ui
+            .checkbox(&mut settings.sidebar_visible, "Show sidebar")
+            .changed();
+        ui.add_space(24.0);
+        ui.label(RichText::new("Editor font").color(p.subtext0).size(12.0));
+        if secondary_button_compact(ui, "−", p).clicked() {
+            settings.font_size = (settings.font_size - 0.5).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            changed = true;
+        }
+        ui.label(
+            RichText::new(format!("{:.1} px", settings.font_size))
+                .color(p.text)
+                .monospace()
+                .size(12.0),
+        );
+        if secondary_button_compact(ui, "+", p).clicked() {
+            settings.font_size = (settings.font_size + 0.5).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn draw_query_settings(
+    ui: &mut egui::Ui,
+    settings: &mut crate::settings::AppSettings,
+    preview_limit_draft: &mut String,
+    p: Palette,
+) -> (bool, Option<bool>) {
+    let mut changed = false;
+    let mut timing_changed = None;
+    ui.label(
+        RichText::new("QUERY & DATA")
+            .color(p.overlay0)
+            .strong()
+            .size(10.5),
+    );
+    ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Preview row limit")
+                .color(p.subtext0)
+                .size(12.0),
+        );
+        styled_input(ui, preview_limit_draft, None, 96.0, "100", p);
+        if let Ok(parsed) = preview_limit_draft.trim().parse::<usize>() {
+            let clamped = parsed.clamp(MIN_PREVIEW_LIMIT, MAX_PREVIEW_LIMIT);
+            if clamped != settings.preview_limit {
+                settings.preview_limit = clamped;
+                changed = true;
+            }
+        }
+        for preset in [100usize, 500, 1000] {
+            if ghost_button(ui, &preset.to_string(), p.subtext0, 11.5).clicked() {
+                settings.preview_limit = preset;
+                *preview_limit_draft = preset.to_string();
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(6.0);
+
+    if ui
+        .checkbox(
+            &mut settings.show_timing,
+            "Show detailed I/O timing (files & bytes scanned)",
+        )
+        .changed()
+    {
+        timing_changed = Some(settings.show_timing);
+        changed = true;
+    }
+
+    changed |= ui
+        .checkbox(
+            &mut settings.execute_on_semicolon_enter,
+            "Run query when pressing Enter after ';'",
+        )
+        .changed();
+
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Default export format")
+            .color(p.subtext0)
+            .size(12.0),
+    );
+    ui.add_space(3.0);
+    let prev_fmt = settings.default_export_format;
+    segmented_control(
+        ui,
+        &ExportFormat::ALL,
+        &mut settings.default_export_format,
+        ExportFormat::label,
+        p,
+    );
+    changed |= settings.default_export_format != prev_fmt;
+
+    (changed, timing_changed)
+}
+
+fn secondary_button_compact(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(p.text).size(13.0))
+            .fill(p.surface0)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(vec2(26.0, 24.0)),
+    )
 }
 
 fn draw_cell(ui: &mut egui::Ui, value: &str, p: Palette) {

@@ -13,6 +13,7 @@ mod fonts;
 mod history;
 mod recent;
 mod results;
+mod settings;
 mod sql;
 mod theme;
 mod worker;
@@ -26,10 +27,10 @@ pub use theme::ThemeChoice;
 /// Options passed to [`run`] when launching the desktop GUI.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchOptions {
-    /// Initial database connection parameters.
-    pub connection: ConnectionConfig,
-    /// Initial color theme.
-    pub theme: ThemeChoice,
+    /// Initial database connection parameters (`None` uses persistent settings or default path).
+    pub connection: Option<ConnectionConfig>,
+    /// Initial color theme override (`None` uses the persisted theme setting).
+    pub theme: Option<ThemeChoice>,
 }
 
 /// Launches the `PotatoDB` desktop GUI window.

@@ -359,11 +359,11 @@ pub fn strip_sql_comments(sql: &str) -> String {
     result.trim().to_string()
 }
 
-/// Returns `true` if `sql` should be executed immediately on plain Enter (matches TUI rules).
+/// Returns `true` if `sql` should be executed immediately on plain Enter (ends with `;`).
 #[must_use]
 pub fn should_execute_on_enter(sql: &str) -> bool {
     let trimmed = sql.trim();
-    !trimmed.is_empty() && (trimmed.starts_with('\\') || trimmed.ends_with(';'))
+    !trimmed.is_empty() && trimmed.ends_with(';')
 }
 
 #[cfg(test)]
@@ -410,7 +410,8 @@ mod tests {
     #[test]
     fn execute_on_enter_rules() {
         assert!(should_execute_on_enter("SELECT 1;"));
-        assert!(should_execute_on_enter("  \\dt  "));
+        assert!(should_execute_on_enter("  SELECT 1;  "));
+        assert!(!should_execute_on_enter("\\dt"));
         assert!(!should_execute_on_enter("SELECT 1"));
         assert!(!should_execute_on_enter("   "));
     }

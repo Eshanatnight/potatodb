@@ -5,8 +5,8 @@ use potatodb_gui::{ConnectionConfig, LaunchOptions, ThemeChoice};
 #[command(name = "potatodb-gui", about = "Native egui GUI for PotatoDB")]
 struct Cli {
     /// Data location: local path, S3 URL (<s3://bucket/prefix>), or in-memory (`:memory:` / `memory://...`)
-    #[arg(long, default_value = "./potatodb_data")]
-    data_dir: String,
+    #[arg(long)]
+    data_dir: Option<String>,
 
     /// S3-compatible endpoint URL (e.g. <http://localhost:9000> for `MinIO`)
     #[arg(long)]
@@ -24,21 +24,22 @@ struct Cli {
     #[arg(long)]
     wal_dir: Option<String>,
 
-    /// Colour theme: 'potato' (default), 'catppuccin-mocha', or 'editorial-light'
-    #[arg(long, default_value = "potato", env = "POTATODB_THEME")]
-    theme: ThemeChoice,
+    /// Colour theme override: 'potato', 'catppuccin-mocha', or 'editorial-light'
+    #[arg(long, env = "POTATODB_THEME")]
+    theme: Option<ThemeChoice>,
 }
 
 fn main() -> Result<(), potatodb_gui::Error> {
     let cli = Cli::parse();
+    let connection = cli.data_dir.map(|data_dir| ConnectionConfig {
+        data_dir,
+        s3_endpoint: cli.s3_endpoint,
+        s3_region: cli.s3_region,
+        s3_allow_http: cli.s3_allow_http,
+        wal_dir: cli.wal_dir,
+    });
     let options = LaunchOptions {
-        connection: ConnectionConfig {
-            data_dir: cli.data_dir,
-            s3_endpoint: cli.s3_endpoint,
-            s3_region: cli.s3_region,
-            s3_allow_http: cli.s3_allow_http,
-            wal_dir: cli.wal_dir,
-        },
+        connection,
         theme: cli.theme,
     };
     potatodb_gui::run(options)

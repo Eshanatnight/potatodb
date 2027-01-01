@@ -16,15 +16,18 @@ use crate::results::QueryResults;
 #[derive(Debug)]
 pub enum DbCommand {
     /// Opens a database (replacing any currently open instance) and previews its first table.
-    Open(ConnectionConfig),
-    /// Executes a SQL statement or `\`-prefixed meta-command.
+    Open {
+        config: ConnectionConfig,
+        preview_limit: usize,
+    },
+    /// Executes a SQL statement.
     Execute(String),
-    /// Loads schema (if needed) and runs `SELECT * FROM "<table>" LIMIT 100`.
-    PreviewTable(String),
+    /// Loads schema (if needed) and runs `SELECT * FROM "<table>" LIMIT <limit>`.
+    PreviewTable { name: String, limit: usize },
     /// Fetches column names and types for `table_name`.
     LoadSchema(String),
-    /// Toggles detailed query timing output (same as `\timing`).
-    ToggleTiming,
+    /// Enables or disables detailed query I/O timing output.
+    SetTiming(bool),
 }
 
 /// Events sent from the database worker back to the GUI thread.
@@ -37,7 +40,7 @@ pub enum DbEvent {
     },
     /// Opening a database failed; the previous connection (if any) remains active.
     OpenFailed { data_url: String, error: String },
-    /// A query or meta-command finished.
+    /// A query finished.
     QueryFinished {
         results: QueryResults,
         status: String,
@@ -51,8 +54,6 @@ pub enum DbEvent {
         table_name: String,
         columns: Vec<(String, String)>,
     },
-    /// Detailed timing mode changed.
-    TimingChanged { enabled: bool },
 }
 
 /// Handle to the background database worker thread.
@@ -116,20 +117,20 @@ impl WorkerState {
 
     async fn handle_command(&mut self, cmd: DbCommand) {
         match cmd {
-            DbCommand::Open(cfg) => self.open_database(cfg).await,
-            DbCommand::Execute(sql) => self.run_query(&sql).await,
-            DbCommand::PreviewTable(name) => self.preview_table(&name).await,
+            DbCommand::Open {
+                config,
+                preview_limit,
+            } => self.open_database(config, preview_limit).await,
+            DbCommand::Execute(sql) => self.execute_sql(&sql, true).await,
+            DbCommand::PreviewTable { name, limit } => self.preview_table(&name, limit).await,
             DbCommand::LoadSchema(name) => self.load_schema(&name).await,
-            DbCommand::ToggleTiming => {
-                self.show_timing = !self.show_timing;
-                self.emit(DbEvent::TimingChanged {
-                    enabled: self.show_timing,
-                });
+            DbCommand::SetTiming(enabled) => {
+                self.show_timing = enabled;
             }
         }
     }
 
-    async fn open_database(&mut self, cfg: ConnectionConfig) {
+    async fn open_database(&mut self, cfg: ConnectionConfig, preview_limit: usize) {
         let requested_url = cfg.data_dir.clone();
         let (data_url, s3_config) = cfg.into_engine_args();
 
@@ -144,7 +145,7 @@ impl WorkerState {
                     tables,
                 });
                 if let Some(first_table) = first {
-                    self.preview_table(&first_table).await;
+                    self.preview_table(&first_table, preview_limit).await;
                 }
             }
             Err(err) => {
@@ -156,10 +157,10 @@ impl WorkerState {
         }
     }
 
-    async fn preview_table(&mut self, name: &str) {
+    async fn preview_table(&mut self, name: &str, limit: usize) {
         self.load_schema(name).await;
         let escaped = name.replace('"', "\"\"");
-        let sql = format!("SELECT * FROM \"{escaped}\" LIMIT 100");
+        let sql = format!("SELECT * FROM \"{escaped}\" LIMIT {}", limit.max(1));
         self.execute_sql(&sql, false).await;
     }
 
@@ -173,123 +174,6 @@ impl WorkerState {
                 columns,
             });
         }
-    }
-
-    async fn run_query(&mut self, sql: &str) {
-        let trimmed = sql.trim();
-        if trimmed.starts_with('\\') {
-            self.run_meta_command(trimmed).await;
-        } else {
-            self.execute_sql(sql, true).await;
-        }
-    }
-
-    async fn run_meta_command(&mut self, cmd: &str) {
-        let start = Instant::now();
-        if self.db.is_none() {
-            self.emit_no_db_error(start);
-            return;
-        }
-
-        match cmd {
-            "\\timing" => {
-                self.show_timing = !self.show_timing;
-                let msg = format!("Timing is {}.", if self.show_timing { "on" } else { "off" });
-                self.emit(DbEvent::TimingChanged {
-                    enabled: self.show_timing,
-                });
-                self.emit(DbEvent::QueryFinished {
-                    results: QueryResults::from_message(msg.clone()),
-                    status: "OK".to_string(),
-                    elapsed: format_elapsed(start.elapsed()),
-                    toast: Some(msg),
-                    tables: None,
-                    clear_schema_cache: false,
-                });
-            }
-            "\\dt" => {
-                self.execute_sql(
-                    "SELECT table_name FROM information_schema.tables \
-                     WHERE table_schema = 'public' ORDER BY table_name",
-                    false,
-                )
-                .await;
-            }
-            "\\dv" => {
-                let mut views = self.db.as_ref().map_or_else(Vec::new, PotatoDB::view_names);
-                views.sort();
-                let rows = views.into_iter().map(|v| vec![v]).collect();
-                self.emit_meta_table(vec!["view_name".to_string()], rows, start);
-            }
-            "\\di" => {
-                let mut idx = self.db.as_ref().map_or_else(Vec::new, PotatoDB::indexes);
-                idx.sort();
-                let rows = idx.into_iter().map(|(n, t)| vec![n, t]).collect();
-                self.emit_meta_table(
-                    vec!["index_name".to_string(), "table_name".to_string()],
-                    rows,
-                    start,
-                );
-            }
-            "\\ds" => {
-                let mut seqs = self
-                    .db
-                    .as_ref()
-                    .map_or_else(Vec::new, PotatoDB::sequence_names);
-                seqs.sort();
-                let rows = seqs.into_iter().map(|s| vec![s]).collect();
-                self.emit_meta_table(vec!["sequence_name".to_string()], rows, start);
-            }
-            "\\df" => {
-                let mut fns = self
-                    .db
-                    .as_ref()
-                    .map_or_else(Vec::new, PotatoDB::function_names);
-                fns.sort();
-                let rows = fns.into_iter().map(|f| vec![f]).collect();
-                self.emit_meta_table(vec!["function_name".to_string()], rows, start);
-            }
-            "\\du" => {
-                let mut users = self.db.as_ref().map_or_else(Vec::new, PotatoDB::user_info);
-                users.sort_by(|a, b| a.0.cmp(&b.0));
-                let rows = users
-                    .into_iter()
-                    .map(|(u, r)| vec![u, r.join(", ")])
-                    .collect();
-                self.emit_meta_table(
-                    vec!["user_name".to_string(), "roles".to_string()],
-                    rows,
-                    start,
-                );
-            }
-            s if s.starts_with("\\d ") => {
-                let table = s[3..].trim().trim_matches('"');
-                let sql = format!("DESCRIBE {table}");
-                self.execute_sql(&sql, false).await;
-            }
-            _ => {
-                self.emit(DbEvent::QueryFinished {
-                    results: QueryResults::from_error(&format!("Unknown command: {cmd}")),
-                    status: "Error".to_string(),
-                    elapsed: format_elapsed(start.elapsed()),
-                    toast: None,
-                    tables: None,
-                    clear_schema_cache: false,
-                });
-            }
-        }
-    }
-
-    fn emit_meta_table(&self, headers: Vec<String>, rows: Vec<Vec<String>>, start: Instant) {
-        let count = rows.len();
-        self.emit(DbEvent::QueryFinished {
-            results: QueryResults::from_table(headers, rows),
-            status: format!("{count} row(s)"),
-            elapsed: format_elapsed(start.elapsed()),
-            toast: None,
-            tables: None,
-            clear_schema_cache: false,
-        });
     }
 
     fn emit_no_db_error(&self, start: Instant) {
@@ -499,12 +383,15 @@ mod tests {
     }
 
     #[test]
-    fn worker_opens_in_memory_db_and_runs_queries_and_meta_commands() {
+    fn worker_opens_in_memory_db_runs_queries_and_applies_timing() {
         let handle = DbHandle::spawn(egui::Context::default()).expect("spawn worker");
-        handle.send(DbCommand::Open(ConnectionConfig {
-            data_dir: ":memory:".to_string(),
-            ..ConnectionConfig::default()
-        }));
+        handle.send(DbCommand::Open {
+            config: ConnectionConfig {
+                data_dir: ":memory:".to_string(),
+                ..ConnectionConfig::default()
+            },
+            preview_limit: crate::settings::DEFAULT_PREVIEW_LIMIT,
+        });
 
         match recv_event(&handle) {
             DbEvent::Opened { data_url, tables } => {
@@ -532,7 +419,7 @@ mod tests {
         }
 
         handle.send(DbCommand::Execute(
-            "INSERT INTO items VALUES (1, 'spud'), (2, 'fry')".to_string(),
+            "INSERT INTO items VALUES (1, 'spud'), (2, 'fry'), (3, 'mash')".to_string(),
         ));
         match recv_event(&handle) {
             DbEvent::QueryFinished { results, .. } => {
@@ -541,7 +428,11 @@ mod tests {
             other => panic!("expected QueryFinished, got {other:?}"),
         }
 
-        handle.send(DbCommand::PreviewTable("items".to_string()));
+        // Preview honors the configured row limit.
+        handle.send(DbCommand::PreviewTable {
+            name: "items".to_string(),
+            limit: 2,
+        });
         match recv_event(&handle) {
             DbEvent::SchemaLoaded {
                 table_name,
@@ -560,39 +451,17 @@ mod tests {
             other => panic!("expected QueryFinished, got {other:?}"),
         }
 
-        // Toggle timing via meta-command.
-        handle.send(DbCommand::Execute("\\timing".to_string()));
-        assert!(matches!(
-            recv_event(&handle),
-            DbEvent::TimingChanged { enabled: true }
-        ));
-        assert!(matches!(recv_event(&handle), DbEvent::QueryFinished { .. }));
-
-        // Meta-commands matching TUI.
-        for cmd in ["\\dt", "\\dv", "\\di", "\\ds", "\\df", "\\du", "\\d items"] {
-            handle.send(DbCommand::Execute(cmd.to_string()));
-            match recv_event(&handle) {
-                DbEvent::QueryFinished { results, .. } => {
-                    assert!(
-                        !results.is_error,
-                        "meta command {cmd} failed: {:?}",
-                        results.message
-                    );
-                }
-                other => panic!("expected QueryFinished for {cmd}, got {other:?}"),
-            }
-        }
-
-        // Unknown meta-command produces an error.
-        handle.send(DbCommand::Execute("\\nope".to_string()));
+        // Detailed timing controlled via SetTiming instead of `\timing`.
+        handle.send(DbCommand::SetTiming(true));
+        handle.send(DbCommand::Execute("SELECT COUNT(*) FROM items".to_string()));
         match recv_event(&handle) {
-            DbEvent::QueryFinished { results, .. } => {
-                assert!(results.is_error);
+            DbEvent::QueryFinished {
+                results, elapsed, ..
+            } => {
+                assert!(!results.is_error);
                 assert!(
-                    results
-                        .message
-                        .as_deref()
-                        .is_some_and(|m| m.contains("Unknown command"))
+                    elapsed.contains(" ms"),
+                    "expected detailed ms timing, got {elapsed:?}"
                 );
             }
             other => panic!("expected QueryFinished, got {other:?}"),

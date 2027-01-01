@@ -4,9 +4,11 @@ use std::fmt;
 use std::str::FromStr;
 
 use egui::{Color32, CornerRadius, Margin, Stroke, Visuals};
+use serde::{Deserialize, Serialize};
 
 /// Which color palette the GUI uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ThemeChoice {
     /// Warm espresso dark palette (default).
     #[default]

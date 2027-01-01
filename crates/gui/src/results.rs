@@ -106,7 +106,8 @@ impl QueryResults {
         }
     }
 
-    /// Constructs a table directly from headers and rows (used by meta-commands).
+    /// Constructs a table directly from headers and rows.
+    #[cfg(test)]
     #[must_use]
     pub fn from_table(headers: Vec<String>, rows: Vec<Vec<String>>) -> Self {
         let widths = headers
