@@ -45,6 +45,7 @@ impl History {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub const fn len(&self) -> usize {
         self.entries.len()

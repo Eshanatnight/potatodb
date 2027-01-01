@@ -10,6 +10,7 @@ mod connection;
 mod error;
 mod export;
 mod history;
+mod recent;
 mod results;
 mod sql;
 mod theme;
@@ -36,12 +37,20 @@ pub struct LaunchOptions {
 ///
 /// Returns an error if the background database worker or `eframe` window fails to start.
 pub fn run(options: LaunchOptions) -> Result<(), Error> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("PotatoDB")
+        .with_app_id("potatodb-gui")
+        .with_inner_size([1200.0, 720.0])
+        .with_min_inner_size([520.0, 380.0]);
+    if cfg!(target_os = "macos") {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("PotatoDB")
-            .with_app_id("potatodb-gui")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([480.0, 360.0]),
+        viewport,
         ..Default::default()
     };
 

@@ -40,6 +40,8 @@ pub struct QueryResults {
     pub rows: Vec<Vec<String>>,
     /// Character width estimates per column (header and sampled values).
     pub column_char_widths: Vec<usize>,
+    /// True when every non-null value in the column is numeric.
+    pub numeric_columns: Vec<bool>,
     pub message: Option<String>,
     pub is_error: bool,
 }
@@ -57,10 +59,12 @@ impl QueryResults {
                     .collect()
             });
             let widths = headers.iter().map(String::len).collect();
+            let numeric_columns = vec![false; headers.len()];
             return Self {
                 headers,
                 rows: Vec::new(),
                 column_char_widths: widths,
+                numeric_columns,
                 message: None,
                 is_error: false,
             };
@@ -91,10 +95,12 @@ impl QueryResults {
             }
         }
 
+        let numeric_columns = detect_numeric_columns(num_cols, &rows);
         Self {
             headers,
             rows,
             column_char_widths: widths,
+            numeric_columns,
             message: None,
             is_error: false,
         }
@@ -115,10 +121,12 @@ impl QueryResults {
                 h.chars().count().max(max_data)
             })
             .collect();
+        let numeric_columns = detect_numeric_columns(headers.len(), &rows);
         Self {
             headers,
             rows,
             column_char_widths: widths,
+            numeric_columns,
             message: None,
             is_error: false,
         }
@@ -131,6 +139,7 @@ impl QueryResults {
             headers: Vec::new(),
             rows: Vec::new(),
             column_char_widths: Vec::new(),
+            numeric_columns: Vec::new(),
             message: Some(msg),
             is_error: false,
         }
@@ -143,6 +152,7 @@ impl QueryResults {
             headers: Vec::new(),
             rows: Vec::new(),
             column_char_widths: Vec::new(),
+            numeric_columns: Vec::new(),
             message: Some(format!("ERROR: {err}")),
             is_error: true,
         }
@@ -162,6 +172,23 @@ impl QueryResults {
     pub const fn row_count(&self) -> usize {
         self.rows.len()
     }
+}
+
+fn detect_numeric_columns(num_cols: usize, rows: &[Vec<String>]) -> Vec<bool> {
+    (0..num_cols)
+        .map(|col| {
+            let mut saw_number = false;
+            for row in rows.iter().take(64) {
+                let Some(val) = row.get(col) else { continue };
+                match classify_cell(val) {
+                    CellKind::Null => {}
+                    CellKind::Number => saw_number = true,
+                    CellKind::Bool | CellKind::Text => return false,
+                }
+            }
+            saw_number
+        })
+        .collect()
 }
 
 #[cfg(test)]

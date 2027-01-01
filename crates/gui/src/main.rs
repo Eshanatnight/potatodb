@@ -24,7 +24,7 @@ struct Cli {
     #[arg(long)]
     wal_dir: Option<String>,
 
-    /// Colour theme: 'catppuccin-mocha' or 'potato' (default)
+    /// Colour theme: 'potato' (default), 'catppuccin-mocha', or 'editorial-light'
     #[arg(long, default_value = "potato", env = "POTATODB_THEME")]
     theme: ThemeChoice,
 }
