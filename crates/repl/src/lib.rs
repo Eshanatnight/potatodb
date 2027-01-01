@@ -359,21 +359,22 @@ async fn execute_file_and_print(db: &mut PotatoDB, path: &str, timing: bool) {
             path,
             ErrorPolicy::ContinueOnError,
             |_stmt, result| match result {
-            Ok(QueryResult::Records(batches)) => {
-                println!("{}", display::format_batches_truncated(batches));
-                println!("({} row(s))", display::row_count(batches));
-                println!();
-            }
-            Ok(QueryResult::Message(msg)) => {
-                println!("{msg}");
-                println!();
-            }
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("ERROR: {e}");
-                eprintln!();
-            }
-        })
+                Ok(QueryResult::Records(batches)) => {
+                    println!("{}", display::format_batches_truncated(batches));
+                    println!("({} row(s))", display::row_count(batches));
+                    println!();
+                }
+                Ok(QueryResult::Message(msg)) => {
+                    println!("{msg}");
+                    println!();
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    eprintln!();
+                }
+            },
+        )
         .await
     {
         Ok(()) => {
