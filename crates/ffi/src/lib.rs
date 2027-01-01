@@ -23,7 +23,7 @@ use arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 use tokio::runtime::Runtime;
 
-use potatodb_engine::{PotatoDB, QueryResult, QueryResultStream, S3Config};
+use potatodb_engine::{ErrorPolicy, PotatoDB, QueryResult, QueryResultStream, S3Config};
 
 /// Opaque database handle visible to C.
 pub struct potato_db {
@@ -757,7 +757,12 @@ pub unsafe extern "C" fn potato_execute_file(
             return ptr::null_mut();
         };
 
-        match db.rt.block_on(db.db.execute_file(path, continue_on_error)) {
+        let error_policy = if continue_on_error {
+            ErrorPolicy::ContinueOnError
+        } else {
+            ErrorPolicy::StopOnError
+        };
+        match db.rt.block_on(db.db.execute_file(path, error_policy)) {
             Ok(results) => {
                 let entries = results
                     .into_iter()
