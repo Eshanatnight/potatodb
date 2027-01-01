@@ -1,9 +1,3 @@
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::option_if_let_else,
-    clippy::branches_sharing_code,
-    clippy::too_many_lines
-)]
 //! Full-screen terminal UI built with ratatui.
 //!
 //! Launched via `cargo run`. Provides a three-panel layout with a table
@@ -352,7 +346,10 @@ impl QueryResults {
                     .map(|f| f.name().clone())
                     .collect()
             });
-            let widths: Vec<u16> = headers.iter().map(|h| h.len() as u16).collect();
+            let widths: Vec<u16> = headers
+                .iter()
+                .map(|h| u16::try_from(h.len()).unwrap_or(u16::MAX))
+                .collect();
             return Self {
                 headers,
                 rows: Vec::new(),
@@ -364,7 +361,10 @@ impl QueryResults {
         let schema = batches[0].schema();
         let headers: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
         let num_cols = headers.len();
-        let mut col_widths: Vec<u16> = headers.iter().map(|h| h.len() as u16).collect();
+        let mut col_widths: Vec<u16> = headers
+            .iter()
+            .map(|h| u16::try_from(h.len()).unwrap_or(u16::MAX))
+            .collect();
         let mut rows: Vec<Vec<String>> = Vec::new();
         let fmt_opts = arrow::util::display::FormatOptions::default();
 
@@ -385,7 +385,8 @@ impl QueryResults {
                 let mut row = Vec::with_capacity(num_cols);
                 for (col_idx, fmt) in formatters.iter().enumerate() {
                     let val = fmt.value(row_idx).to_string();
-                    col_widths[col_idx] = col_widths[col_idx].max(val.len() as u16);
+                    col_widths[col_idx] =
+                        col_widths[col_idx].max(u16::try_from(val.len()).unwrap_or(u16::MAX));
                     row.push(val);
                 }
                 rows.push(row);
@@ -785,6 +786,72 @@ impl App {
         Action::Execute(sql)
     }
 
+    fn query_move_up(&mut self) {
+        if self.cursor_row > 0 {
+            self.cursor_row -= 1;
+            self.cursor_col = self.cursor_col.min(self.input_lines[self.cursor_row].len());
+        } else if !self.history.is_empty() {
+            let idx = match self.history_pos {
+                Some(i) if i > 0 => i - 1,
+                Some(i) => i,
+                None => self.history.len() - 1,
+            };
+            self.history_pos = Some(idx);
+            let entry = self.history[idx].clone();
+            self.input_lines = entry.split('\n').map(String::from).collect();
+            self.cursor_row = self.input_lines.len().saturating_sub(1);
+            self.cursor_col = self.input_lines[self.cursor_row].len();
+        }
+    }
+
+    fn query_move_down(&mut self) {
+        if self.cursor_row + 1 < self.input_lines.len() {
+            self.cursor_row += 1;
+            self.cursor_col = self.cursor_col.min(self.input_lines[self.cursor_row].len());
+        } else if let Some(idx) = self.history_pos {
+            if idx + 1 < self.history.len() {
+                self.history_pos = Some(idx + 1);
+                let entry = self.history[idx + 1].clone();
+                self.input_lines = entry.split('\n').map(String::from).collect();
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+            } else {
+                self.history_pos = None;
+                self.clear_input();
+            }
+        }
+    }
+
+    fn query_insert_newline(&mut self) {
+        let line = self.input_lines[self.cursor_row].clone();
+        let rest = line[self.cursor_col..].to_string();
+        self.input_lines[self.cursor_row].truncate(self.cursor_col);
+        self.cursor_row += 1;
+        self.input_lines.insert(self.cursor_row, rest);
+        self.cursor_col = 0;
+    }
+
+    fn query_backspace(&mut self) {
+        if self.cursor_col > 0 {
+            self.cursor_col -= 1;
+            self.input_lines[self.cursor_row].remove(self.cursor_col);
+        } else if self.cursor_row > 0 {
+            let removed = self.input_lines.remove(self.cursor_row);
+            self.cursor_row -= 1;
+            self.cursor_col = self.input_lines[self.cursor_row].len();
+            self.input_lines[self.cursor_row].push_str(&removed);
+        }
+    }
+
+    fn query_delete(&mut self) {
+        if self.cursor_col < self.input_lines[self.cursor_row].len() {
+            self.input_lines[self.cursor_row].remove(self.cursor_col);
+        } else if self.cursor_row + 1 < self.input_lines.len() {
+            let next = self.input_lines.remove(self.cursor_row + 1);
+            self.input_lines[self.cursor_row].push_str(&next);
+        }
+    }
+
     fn handle_query_key(&mut self, key: event::KeyEvent) -> Action {
         self.dismiss_completion();
         match (key.modifiers, key.code) {
@@ -794,18 +861,10 @@ impl App {
             (_, KeyCode::Enter) => {
                 let text = self.input_text();
                 let trimmed = text.trim();
-                if trimmed.starts_with('\\') && !trimmed.is_empty() {
+                if !trimmed.is_empty() && (trimmed.starts_with('\\') || trimmed.ends_with(';')) {
                     return self.try_execute();
                 }
-                if trimmed.ends_with(';') && !trimmed.is_empty() {
-                    return self.try_execute();
-                }
-                let line = self.input_lines[self.cursor_row].clone();
-                let rest = line[self.cursor_col..].to_string();
-                self.input_lines[self.cursor_row].truncate(self.cursor_col);
-                self.cursor_row += 1;
-                self.input_lines.insert(self.cursor_row, rest);
-                self.cursor_col = 0;
+                self.query_insert_newline();
                 Action::None
             }
             (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
@@ -821,51 +880,22 @@ impl App {
                 self.clear_input();
                 Action::None
             }
-            (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
-                if let Some(name) = self.tables.get(self.selected_table).cloned() {
+            (KeyModifiers::CONTROL, KeyCode::Char('d')) => self
+                .tables
+                .get(self.selected_table)
+                .map_or(Action::None, |name| {
                     Action::Execute(format!(
                         "SELECT column_name, data_type, is_nullable \
                          FROM information_schema.columns \
                          WHERE table_name = '{name}'"
                     ))
-                } else {
-                    Action::None
-                }
-            }
+                }),
             (_, KeyCode::Up) => {
-                if self.cursor_row > 0 {
-                    self.cursor_row -= 1;
-                    self.cursor_col = self.cursor_col.min(self.input_lines[self.cursor_row].len());
-                } else if !self.history.is_empty() {
-                    let idx = match self.history_pos {
-                        Some(i) if i > 0 => i - 1,
-                        Some(i) => i,
-                        None => self.history.len() - 1,
-                    };
-                    self.history_pos = Some(idx);
-                    let entry = self.history[idx].clone();
-                    self.input_lines = entry.split('\n').map(String::from).collect();
-                    self.cursor_row = self.input_lines.len().saturating_sub(1);
-                    self.cursor_col = self.input_lines[self.cursor_row].len();
-                }
+                self.query_move_up();
                 Action::None
             }
             (_, KeyCode::Down) => {
-                if self.cursor_row + 1 < self.input_lines.len() {
-                    self.cursor_row += 1;
-                    self.cursor_col = self.cursor_col.min(self.input_lines[self.cursor_row].len());
-                } else if let Some(idx) = self.history_pos {
-                    if idx + 1 < self.history.len() {
-                        self.history_pos = Some(idx + 1);
-                        let entry = self.history[idx + 1].clone();
-                        self.input_lines = entry.split('\n').map(String::from).collect();
-                        self.cursor_row = 0;
-                        self.cursor_col = 0;
-                    } else {
-                        self.history_pos = None;
-                        self.clear_input();
-                    }
-                }
+                self.query_move_down();
                 Action::None
             }
             (_, KeyCode::Left) => {
@@ -895,24 +925,11 @@ impl App {
                 Action::None
             }
             (_, KeyCode::Backspace) => {
-                if self.cursor_col > 0 {
-                    self.cursor_col -= 1;
-                    self.input_lines[self.cursor_row].remove(self.cursor_col);
-                } else if self.cursor_row > 0 {
-                    let removed = self.input_lines.remove(self.cursor_row);
-                    self.cursor_row -= 1;
-                    self.cursor_col = self.input_lines[self.cursor_row].len();
-                    self.input_lines[self.cursor_row].push_str(&removed);
-                }
+                self.query_backspace();
                 Action::None
             }
             (_, KeyCode::Delete) => {
-                if self.cursor_col < self.input_lines[self.cursor_row].len() {
-                    self.input_lines[self.cursor_row].remove(self.cursor_col);
-                } else if self.cursor_row + 1 < self.input_lines.len() {
-                    let next = self.input_lines.remove(self.cursor_row + 1);
-                    self.input_lines[self.cursor_row].push_str(&next);
-                }
+                self.query_delete();
                 Action::None
             }
             (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char(c)) => {
@@ -939,13 +956,10 @@ impl App {
                 }
                 Action::None
             }
-            KeyCode::Enter => {
-                if let Some(name) = self.tables.get(self.selected_table) {
-                    Action::PreviewTable(name.clone())
-                } else {
-                    Action::None
-                }
-            }
+            KeyCode::Enter => self
+                .tables
+                .get(self.selected_table)
+                .map_or(Action::None, |name| Action::PreviewTable(name.clone())),
             _ => Action::None,
         }
     }
@@ -1197,7 +1211,7 @@ impl App {
                     .map(|r| r.get(i).map_or(0, String::len))
                     .max()
                     .unwrap_or(0);
-                h.len().max(max_data) as u16
+                u16::try_from(h.len().max(max_data)).unwrap_or(u16::MAX)
             })
             .collect();
         self.results = QueryResults {
@@ -1494,7 +1508,10 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let term_width = frame.area().width;
     let show_sidebar = term_width >= 60;
 
-    let input_height = (app.input_lines.len() as u16 + 2).clamp(3, 8);
+    let input_height = u16::try_from(app.input_lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .clamp(3, 8);
 
     let [title_area, body_area, query_area, status_area] = Layout::vertical([
         Constraint::Length(1),
@@ -1649,23 +1666,31 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn results_title(app: &App, row_count: usize) -> String {
+    app.tables.get(app.selected_table).map_or_else(
+        || {
+            if row_count > 0 {
+                format!(" Results ({row_count} rows) ")
+            } else {
+                " Results ".to_string()
+            }
+        },
+        |name| {
+            if row_count > 0 {
+                format!(" {name} ({row_count} rows) ")
+            } else {
+                format!(" {name} ")
+            }
+        },
+    )
+}
+
 fn draw_results(frame: &mut Frame, app: &mut App, area: Rect) {
     let t = &app.theme;
     let focused = app.focus == Focus::Results;
     let border_color = if focused { t.accent2 } else { t.surface1 };
     let row_count = app.results.row_count();
-
-    let title_text = if let Some(name) = app.tables.get(app.selected_table) {
-        if row_count > 0 {
-            format!(" {name} ({row_count} rows) ")
-        } else {
-            format!(" {name} ")
-        }
-    } else if row_count > 0 {
-        format!(" Results ({row_count} rows) ")
-    } else {
-        " Results ".to_string()
-    };
+    let title_text = results_title(app, row_count);
 
     let block = Block::bordered()
         .border_type(BorderType::Plain)
@@ -1803,21 +1828,24 @@ fn draw_query_input(frame: &mut Frame, app: &App, area: Rect) {
 
     if focused {
         frame.set_cursor_position(Position::new(
-            area.x + 1 + app.cursor_col as u16,
-            area.y + 1 + app.cursor_row as u16,
+            area.x + 1 + u16::try_from(app.cursor_col).unwrap_or(u16::MAX),
+            area.y + 1 + u16::try_from(app.cursor_row).unwrap_or(u16::MAX),
         ));
     }
 }
 
 fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
-    let left = if let Some(toast) = &app.toast {
-        toast.message.clone()
-    } else if app.status.is_empty() {
-        String::new()
-    } else {
-        format!("{} ({})", app.status, app.elapsed)
-    };
+    let left = app.toast.as_ref().map_or_else(
+        || {
+            if app.status.is_empty() {
+                String::new()
+            } else {
+                format!("{} ({})", app.status, app.elapsed)
+            }
+        },
+        |toast| toast.message.clone(),
+    );
 
     let right = "F1:help Tab:focus Ctrl+S:export q:quit";
     let pad = (area.width as usize).saturating_sub(left.len() + right.len() + 2);
@@ -2015,10 +2043,14 @@ fn draw_completion_popup(frame: &mut Frame, app: &App) {
     };
     let visible: Vec<&String> = comp.candidates.iter().skip(start).take(max_show).collect();
 
-    let width = visible.iter().map(|s| s.len()).max().unwrap_or(10) as u16 + 4;
-    let height = visible.len() as u16 + 2;
+    let width = u16::try_from(visible.iter().map(|s| s.len()).max().unwrap_or(10))
+        .unwrap_or(u16::MAX)
+        .saturating_add(4);
+    let height = u16::try_from(visible.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
 
-    let x = app.query_area.x + 1 + comp.start_col as u16;
+    let x = app.query_area.x + 1 + u16::try_from(comp.start_col).unwrap_or(u16::MAX);
     let y = app.query_area.y.saturating_sub(height);
     let popup_area = Rect::new(
         x.min(frame.area().width.saturating_sub(width)),

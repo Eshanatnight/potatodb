@@ -1,11 +1,3 @@
-#![allow(
-    non_camel_case_types,
-    clippy::items_after_statements,
-    clippy::manual_let_else,
-    clippy::option_if_let_else,
-    clippy::cast_possible_wrap,
-    clippy::cast_possible_truncation
-)]
 //! C / C++ FFI bindings for the `PotatoDB` engine.
 //!
 //! Exposes an opaque `potato_db` handle and `potato_result` handle that
@@ -26,6 +18,7 @@ use tokio::runtime::Runtime;
 use potatodb_engine::{ErrorPolicy, PotatoDB, QueryResult, QueryResultStream, S3Config};
 
 /// Opaque database handle visible to C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_db {
     db: PotatoDB,
     rt: Runtime,
@@ -35,12 +28,14 @@ pub struct potato_db {
 /// Tag indicating what kind of result a query produced.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub enum potato_result_kind {
     POTATO_RESULT_RECORDS = 0,
     POTATO_RESULT_MESSAGE = 1,
 }
 
 /// Opaque query-result handle visible to C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_result {
     kind: potato_result_kind,
     batches: Vec<RecordBatch>,
@@ -52,6 +47,7 @@ pub struct potato_result {
 
 /// Column type tag exposed to C callers.
 #[repr(C)]
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub enum potato_column_type {
     POTATO_TYPE_NULL = 0,
     POTATO_TYPE_BOOL = 1,
@@ -72,17 +68,20 @@ pub enum potato_column_type {
 }
 
 /// Opaque string-list handle for C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_string_list {
     items: Vec<CString>,
 }
 
 /// Opaque index-list handle for C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_index_list {
     names: Vec<CString>,
     tables: Vec<CString>,
 }
 
 /// Opaque result-list handle for C (returned by `execute_file`).
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_result_list {
     entries: Vec<ResultListEntry>,
 }
@@ -94,6 +93,7 @@ struct ResultListEntry {
 }
 
 /// Opaque query-log handle for C.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_query_log {
     entries: Vec<QueryLogCEntry>,
 }
@@ -110,6 +110,7 @@ struct QueryLogCEntry {
 ///
 /// The `potato_db` that created this stream must remain alive (not closed)
 /// for the entire lifetime of the stream handle.
+#[expect(non_camel_case_types, reason = "C ABI naming convention")]
 pub struct potato_stream {
     rt: *const Runtime,
     inner: StreamInner,
@@ -256,14 +257,12 @@ pub unsafe extern "C" fn potato_open(
             None
         };
 
-        let rt = match Runtime::new() {
-            Ok(rt) => rt,
-            Err(_) => return ptr::null_mut(),
+        let Ok(rt) = Runtime::new() else {
+            return ptr::null_mut();
         };
 
-        let db = match rt.block_on(PotatoDB::new(data_dir, s3_config)) {
-            Ok(db) => db,
-            Err(_) => return ptr::null_mut(),
+        let Ok(db) = rt.block_on(PotatoDB::new(data_dir, s3_config)) else {
+            return ptr::null_mut();
         };
 
         Box::into_raw(Box::new(potato_db {
@@ -319,10 +318,7 @@ pub unsafe extern "C" fn potato_last_error(db: *const potato_db) -> *const c_cha
             return ptr::null();
         }
         // SAFETY: `db` was checked non-NULL and caller guarantees it is valid.
-        match unsafe { (*db).last_error.as_ref() } {
-            Some(s) => s.as_ptr(),
-            None => ptr::null(),
-        }
+        unsafe { (*db).last_error.as_deref() }.map_or(ptr::null(), std::ffi::CStr::as_ptr)
     })
 }
 
@@ -404,9 +400,9 @@ pub unsafe extern "C" fn potato_table_columns(
         if db.is_null() {
             return ptr::null_mut();
         }
-        let table_name = match /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */ unsafe { cstr_to_str(table_name) } {
-            Some(s) => s,
-            None => return ptr::null_mut(),
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(table_name) = (unsafe { cstr_to_str(table_name) }) else {
+            return ptr::null_mut();
         };
         // SAFETY: `db` was checked non-NULL and caller guarantees it is valid.
         let cols = unsafe { (*db).db.table_columns(table_name) };
@@ -657,12 +653,8 @@ pub unsafe extern "C" fn potato_execute(
         let db = unsafe { &mut *db };
         db.last_error = None;
 
-        let sql = if let Some(s) =
-            /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */
-            unsafe { cstr_to_str(sql) }
-        {
-            s
-        } else {
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(sql) = (unsafe { cstr_to_str(sql) }) else {
             set_error(db, "NULL sql pointer".into());
             return ptr::null_mut();
         };
@@ -698,12 +690,8 @@ pub unsafe extern "C" fn potato_execute_readonly(
         let db = unsafe { &mut *db };
         db.last_error = None;
 
-        let sql = if let Some(s) =
-            /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */
-            unsafe { cstr_to_str(sql) }
-        {
-            s
-        } else {
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(sql) = (unsafe { cstr_to_str(sql) }) else {
             set_error(db, "NULL sql pointer".into());
             return ptr::null_mut();
         };
@@ -747,12 +735,8 @@ pub unsafe extern "C" fn potato_execute_file(
         let db = unsafe { &mut *db };
         db.last_error = None;
 
-        let path = if let Some(s) =
-            /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */
-            unsafe { cstr_to_str(path) }
-        {
-            s
-        } else {
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(path) = (unsafe { cstr_to_str(path) }) else {
             set_error(db, "NULL path pointer".into());
             return ptr::null_mut();
         };
@@ -861,10 +845,10 @@ pub unsafe extern "C" fn potato_result_list_result(
         if index >= list.entries.len() {
             return ptr::null();
         }
-        match list.entries[index].result.as_ref() {
-            Some(r) => std::ptr::from_ref::<potato_result>(r),
-            None => ptr::null(),
-        }
+        list.entries[index]
+            .result
+            .as_ref()
+            .map_or(ptr::null(), std::ptr::from_ref::<potato_result>)
     })
 }
 
@@ -889,10 +873,10 @@ pub unsafe extern "C" fn potato_result_list_error(
         if index >= list.entries.len() {
             return ptr::null();
         }
-        match list.entries[index].error.as_ref() {
-            Some(e) => e.as_ptr(),
-            None => ptr::null(),
-        }
+        list.entries[index]
+            .error
+            .as_deref()
+            .map_or(ptr::null(), std::ffi::CStr::as_ptr)
     })
 }
 
@@ -935,7 +919,7 @@ pub unsafe extern "C" fn potato_recent_queries(db: *const potato_db) -> *mut pot
             .into_iter()
             .map(|e| QueryLogCEntry {
                 sql: CString::new(e.sql).unwrap_or_default(),
-                duration_ms: e.duration.as_millis() as u64,
+                duration_ms: u64::try_from(e.duration.as_millis()).unwrap_or(u64::MAX),
                 rows: e.rows,
             })
             .collect();
@@ -1097,12 +1081,8 @@ pub unsafe extern "C" fn potato_backup(db: *mut potato_db, archive_path: *const 
         let db = unsafe { &mut *db };
         db.last_error = None;
 
-        let archive_path = if let Some(s) =
-            /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */
-            unsafe { cstr_to_str(archive_path) }
-        {
-            s
-        } else {
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(archive_path) = (unsafe { cstr_to_str(archive_path) }) else {
             set_error(db, "NULL archive_path pointer".into());
             return -1;
         };
@@ -1134,12 +1114,8 @@ pub unsafe extern "C" fn potato_restore(db: *mut potato_db, archive_path: *const
         let db = unsafe { &mut *db };
         db.last_error = None;
 
-        let archive_path = if let Some(s) =
-            /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */
-            unsafe { cstr_to_str(archive_path) }
-        {
-            s
-        } else {
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(archive_path) = (unsafe { cstr_to_str(archive_path) }) else {
             set_error(db, "NULL archive_path pointer".into());
             return -1;
         };
@@ -1261,14 +1237,10 @@ pub unsafe extern "C" fn potato_table_parquet_file_count(
             return -1;
         }
         match db.rt.block_on(db.db.parquet_file_count(table_name)) {
-            Ok(count) => {
-                if let Ok(v) = i64::try_from(count) {
-                    v
-                } else {
-                    set_error(db, "parquet file count overflowed i64".into());
-                    -1
-                }
-            }
+            Ok(count) => i64::try_from(count).unwrap_or_else(|_| {
+                set_error(db, "parquet file count overflowed i64".into());
+                -1
+            }),
             Err(e) => {
                 set_error(db, e.to_string());
                 -1
@@ -1310,14 +1282,10 @@ pub unsafe extern "C" fn potato_table_total_bytes(
             return -1;
         }
         match db.rt.block_on(db.db.table_total_bytes(table_name)) {
-            Ok(bytes) => {
-                if let Ok(v) = i64::try_from(bytes) {
-                    v
-                } else {
-                    set_error(db, "table total bytes overflowed i64".into());
-                    -1
-                }
-            }
+            Ok(bytes) => i64::try_from(bytes).unwrap_or_else(|_| {
+                set_error(db, "table total bytes overflowed i64".into());
+                -1
+            }),
             Err(e) => {
                 set_error(db, e.to_string());
                 -1
@@ -1359,14 +1327,10 @@ pub unsafe extern "C" fn potato_table_oldest_file_age_secs(
             return -1;
         }
         match db.rt.block_on(db.db.table_oldest_file_age_secs(table_name)) {
-            Ok(age) => {
-                if let Ok(v) = i64::try_from(age) {
-                    v
-                } else {
-                    set_error(db, "oldest file age overflowed i64".into());
-                    -1
-                }
-            }
+            Ok(age) => i64::try_from(age).unwrap_or_else(|_| {
+                set_error(db, "oldest file age overflowed i64".into());
+                -1
+            }),
             Err(e) => {
                 set_error(db, e.to_string());
                 -1
@@ -1409,10 +1373,7 @@ pub unsafe extern "C" fn potato_result_message(res: *const potato_result) -> *co
             return ptr::null();
         }
         // SAFETY: `res` was checked non-NULL and caller guarantees it is valid.
-        match unsafe { (*res).message.as_ref() } {
-            Some(s) => s.as_ptr(),
-            None => ptr::null(),
-        }
+        unsafe { (*res).message.as_deref() }.map_or(ptr::null(), std::ffi::CStr::as_ptr)
     })
 }
 
@@ -1586,10 +1547,9 @@ pub unsafe extern "C" fn potato_result_is_null(
         if res.is_null() {
             return true;
         }
-        let (batch, local_row) = match // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
-        resolve_row(unsafe { &(*res).batches }, row) {
-            Some(v) => v,
-            None => return true,
+        // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
+        let Some((batch, local_row)) = resolve_row(unsafe { &(*res).batches }, row) else {
+            return true;
         };
         if col >= batch.num_columns() {
             return true;
@@ -1611,17 +1571,16 @@ pub unsafe extern "C" fn potato_result_get_int(
     col: usize,
 ) -> i64 {
     ffi_catch(0, || {
-        if res.is_null() {
-            return 0;
-        }
         use arrow::array::{
             Array, Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array, UInt16Array,
             UInt32Array, UInt64Array,
         };
-        let (batch, local_row) = match // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
-        resolve_row(unsafe { &(*res).batches }, row) {
-            Some(v) => v,
-            None => return 0,
+        if res.is_null() {
+            return 0;
+        }
+        // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
+        let Some((batch, local_row)) = resolve_row(unsafe { &(*res).batches }, row) else {
+            return 0;
         };
         if col >= batch.num_columns() {
             return 0;
@@ -1652,7 +1611,7 @@ pub unsafe extern "C" fn potato_result_get_int(
             return i64::from(a.value(local_row));
         }
         if let Some(a) = arr.as_any().downcast_ref::<UInt64Array>() {
-            return a.value(local_row) as i64;
+            return a.value(local_row).cast_signed();
         }
         0
     })
@@ -1670,14 +1629,13 @@ pub unsafe extern "C" fn potato_result_get_double(
     col: usize,
 ) -> f64 {
     ffi_catch(0.0, || {
+        use arrow::array::{Array, Float32Array, Float64Array};
         if res.is_null() {
             return 0.0;
         }
-        use arrow::array::{Array, Float32Array, Float64Array};
-        let (batch, local_row) = match // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
-        resolve_row(unsafe { &(*res).batches }, row) {
-            Some(v) => v,
-            None => return 0.0,
+        // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
+        let Some((batch, local_row)) = resolve_row(unsafe { &(*res).batches }, row) else {
+            return 0.0;
         };
         if col >= batch.num_columns() {
             return 0.0;
@@ -1708,14 +1666,13 @@ pub unsafe extern "C" fn potato_result_get_bool(
     col: usize,
 ) -> bool {
     ffi_catch(false, || {
+        use arrow::array::BooleanArray;
         if res.is_null() {
             return false;
         }
-        use arrow::array::BooleanArray;
-        let (batch, local_row) = match // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
-        resolve_row(unsafe { &(*res).batches }, row) {
-            Some(v) => v,
-            None => return false,
+        // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
+        let Some((batch, local_row)) = resolve_row(unsafe { &(*res).batches }, row) else {
+            return false;
         };
         if col >= batch.num_columns() {
             return false;
@@ -1743,14 +1700,13 @@ pub unsafe extern "C" fn potato_result_get_date(
     col: usize,
 ) -> i64 {
     ffi_catch(0, || {
+        use arrow::array::{Array, Date32Array, Date64Array};
         if res.is_null() {
             return 0;
         }
-        use arrow::array::{Array, Date32Array, Date64Array};
-        let (batch, local_row) = match // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
-        resolve_row(unsafe { &(*res).batches }, row) {
-            Some(v) => v,
-            None => return 0,
+        // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
+        let Some((batch, local_row)) = resolve_row(unsafe { &(*res).batches }, row) else {
+            return 0;
         };
         if col >= batch.num_columns() {
             return 0;
@@ -1783,17 +1739,16 @@ pub unsafe extern "C" fn potato_result_get_timestamp(
     col: usize,
 ) -> i64 {
     ffi_catch(0, || {
-        if res.is_null() {
-            return 0;
-        }
         use arrow::array::{
             Array, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
             TimestampSecondArray,
         };
-        let (batch, local_row) = match // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
-        resolve_row(unsafe { &(*res).batches }, row) {
-            Some(v) => v,
-            None => return 0,
+        if res.is_null() {
+            return 0;
+        }
+        // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
+        let Some((batch, local_row)) = resolve_row(unsafe { &(*res).batches }, row) else {
+            return 0;
         };
         if col >= batch.num_columns() {
             return 0;
@@ -1839,10 +1794,9 @@ pub unsafe extern "C" fn potato_result_get_string(
         if res.is_null() {
             return ptr::null_mut();
         }
-        let (batch, local_row) = match // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
-        resolve_row(unsafe { &(*res).batches }, row) {
-            Some(v) => v,
-            None => return ptr::null_mut(),
+        // SAFETY: `res` was checked non-NULL and caller guarantees it is a valid handle.
+        let Some((batch, local_row)) = resolve_row(unsafe { &(*res).batches }, row) else {
+            return ptr::null_mut();
         };
         if col >= batch.num_columns() {
             return ptr::null_mut();
@@ -1861,10 +1815,9 @@ pub unsafe extern "C" fn potato_result_get_string(
         }
 
         // Generic path: use Arrow display formatting for any other type.
-        match arrow_value_to_string(arr.as_ref(), local_row) {
-            Some(s) => CString::new(s).map_or(ptr::null_mut(), CString::into_raw),
-            None => ptr::null_mut(),
-        }
+        arrow_value_to_string(arr.as_ref(), local_row)
+            .and_then(|s| CString::new(s).ok())
+            .map_or(ptr::null_mut(), CString::into_raw)
     })
 }
 
@@ -1923,21 +1876,13 @@ pub unsafe extern "C" fn potato_prepare(
         let db = unsafe { &mut *db };
         db.last_error = None;
 
-        let name = if let Some(s) =
-            /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */
-            unsafe { cstr_to_str(name) }
-        {
-            s
-        } else {
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(name) = (unsafe { cstr_to_str(name) }) else {
             set_error(db, "NULL name pointer".into());
             return -1;
         };
-        let sql = if let Some(s) =
-            /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */
-            unsafe { cstr_to_str(sql) }
-        {
-            s
-        } else {
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(sql) = (unsafe { cstr_to_str(sql) }) else {
             set_error(db, "NULL sql pointer".into());
             return -1;
         };
@@ -1974,12 +1919,8 @@ pub unsafe extern "C" fn potato_execute_prepared(
         let db = unsafe { &mut *db };
         db.last_error = None;
 
-        let name = if let Some(s) =
-            /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */
-            unsafe { cstr_to_str(name) }
-        {
-            s
-        } else {
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(name) = (unsafe { cstr_to_str(name) }) else {
             set_error(db, "NULL name pointer".into());
             return ptr::null_mut();
         };
@@ -2047,12 +1988,8 @@ pub unsafe extern "C" fn potato_execute_stream(
         let db = unsafe { &mut *db };
         db.last_error = None;
 
-        let sql = if let Some(s) =
-            /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */
-            unsafe { cstr_to_str(sql) }
-        {
-            s
-        } else {
+        // SAFETY: Caller guarantees non-NULL C string pointer is valid.
+        let Some(sql) = (unsafe { cstr_to_str(sql) }) else {
             set_error(db, "NULL sql pointer".into());
             return ptr::null_mut();
         };

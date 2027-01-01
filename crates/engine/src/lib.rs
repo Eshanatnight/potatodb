@@ -1,10 +1,3 @@
-#![allow(
-    clippy::too_many_lines,
-    clippy::option_if_let_else,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::option_option
-)]
 //! Core database engine that wraps a `DataFusion` [`SessionContext`].
 //!
 //! The engine intercepts DDL statements (`CREATE TABLE`, `DROP TABLE`,
@@ -567,19 +560,34 @@ fn parse_parquet_compression(s: &str) -> parquet::basic::Compression {
         "gzip" => Compression::GZIP(GzipLevel::default()),
         "brotli" => Compression::BROTLI(BrotliLevel::default()),
         "zstd" => Compression::ZSTD(ZstdLevel::default()),
-        other => {
-            if let Some(lvl) = extract_level(other, "zstd") {
-                Compression::ZSTD(ZstdLevel::try_new(lvl).unwrap_or_default())
-            } else if let Some(lvl) = extract_level(other, "gzip") {
-                #[allow(clippy::cast_sign_loss)]
-                Compression::GZIP(GzipLevel::try_new(lvl as u32).unwrap_or_default())
-            } else if let Some(lvl) = extract_level(other, "brotli") {
-                #[allow(clippy::cast_sign_loss)]
-                Compression::BROTLI(BrotliLevel::try_new(lvl as u32).unwrap_or_default())
-            } else {
-                Compression::ZSTD(ZstdLevel::try_new(3).unwrap_or_default())
-            }
-        }
+        other => extract_level(other, "zstd").map_or_else(
+            || {
+                extract_level(other, "gzip").map_or_else(
+                    || {
+                        extract_level(other, "brotli").map_or_else(
+                            || Compression::ZSTD(ZstdLevel::try_new(3).unwrap_or_default()),
+                            |lvl| {
+                                Compression::BROTLI(
+                                    u32::try_from(lvl)
+                                        .ok()
+                                        .and_then(|l| BrotliLevel::try_new(l).ok())
+                                        .unwrap_or_default(),
+                                )
+                            },
+                        )
+                    },
+                    |lvl| {
+                        Compression::GZIP(
+                            u32::try_from(lvl)
+                                .ok()
+                                .and_then(|l| GzipLevel::try_new(l).ok())
+                                .unwrap_or_default(),
+                        )
+                    },
+                )
+            },
+            |lvl| Compression::ZSTD(ZstdLevel::try_new(lvl).unwrap_or_default()),
+        ),
     }
 }
 
@@ -718,67 +726,7 @@ impl PotatoDB {
         ctx.register_udtf("generate_series", Arc::clone(gs.function()));
 
         let (store, data_location, s3_prefix, data_url_normalized) =
-            if data_url.starts_with("s3://") {
-                let parsed = Url::parse(&data_url)?;
-                let bucket = parsed
-                    .host_str()
-                    .ok_or("Missing bucket name in S3 URL")?
-                    .to_string();
-                let prefix = parsed
-                    .path()
-                    .trim_start_matches('/')
-                    .trim_end_matches('/')
-                    .to_string();
-
-                let mut builder = AmazonS3Builder::from_env().with_bucket_name(&bucket);
-
-                if let Some(ref cfg) = s3_config {
-                    if let Some(ref endpoint) = cfg.endpoint {
-                        builder = builder.with_endpoint(endpoint);
-                    }
-                    if let Some(ref region) = cfg.region {
-                        builder = builder.with_region(region);
-                    }
-                    if cfg.allow_http {
-                        builder = builder.with_allow_http(true);
-                    }
-                }
-
-                let s3: Arc<dyn ObjectStore> = Arc::new(builder.build()?);
-                let bucket_url = Url::parse(&format!("s3://{bucket}"))?;
-                ctx.register_object_store(&bucket_url, s3.clone());
-
-                let normalized =
-                    format!("s3://{bucket}") + if prefix.is_empty() { "" } else { "/" } + &prefix;
-                (s3, DataLocationKind::S3, prefix, normalized)
-            } else if let Some((host, prefix)) = try_parse_memory_url(&data_url)? {
-                let memory_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-                let bucket_url = Url::parse(&format!("memory://{host}/"))?;
-                ctx.register_object_store(&bucket_url, memory_store.clone());
-                let normalized = memory_data_url(&host, &prefix);
-                (memory_store, DataLocationKind::Memory, prefix, normalized)
-            } else {
-                let abs_path = PathBuf::from(&data_url);
-                std::fs::create_dir_all(&abs_path)?;
-                let abs_path = abs_path.canonicalize()?;
-                // On Windows, canonicalize() returns paths with the \\?\ extended-length
-                // prefix which disables path normalization (forward slashes are not
-                // treated as separators).  Strip the prefix so that the rest of the
-                // engine can safely join paths with `/`.
-                #[cfg(windows)]
-                let abs_path = {
-                    let s = abs_path.to_string_lossy();
-                    if let Some(stripped) = s.strip_prefix(r"\\?\") {
-                        PathBuf::from(stripped)
-                    } else {
-                        abs_path
-                    }
-                };
-                let local: Arc<dyn ObjectStore> =
-                    Arc::new(LocalFileSystem::new_with_prefix(&abs_path)?);
-                let normalized = abs_path.to_string_lossy().to_string();
-                (local, DataLocationKind::Local, String::new(), normalized)
-            };
+            init_object_store(&ctx, &data_url, s3_config.as_ref())?;
 
         let catalog_obj_path = if data_location == DataLocationKind::Local || s3_prefix.is_empty() {
             ObjPath::from("catalog.json")
@@ -790,139 +738,24 @@ impl PotatoDB {
             .await
             .map_err(Error::catalog)?;
 
-        let wal_base_dir = if data_location == DataLocationKind::Memory {
-            None
-        } else if data_location == DataLocationKind::S3 {
-            Some({
-                let dir = s3_config
+        let wal_base_dir = match data_location {
+            DataLocationKind::Memory => None,
+            DataLocationKind::S3 => Some(PathBuf::from(
+                s3_config
                     .as_ref()
                     .and_then(|c| c.wal_dir.clone())
-                    .unwrap_or_else(|| ".potatodb_s3_wal".to_string());
-                PathBuf::from(dir)
-            })
-        } else {
-            Some(PathBuf::from(&data_url_normalized))
+                    .unwrap_or_else(|| ".potatodb_s3_wal".to_string()),
+            )),
+            DataLocationKind::Local => Some(PathBuf::from(&data_url_normalized)),
         };
 
-        let (wal, arrow_wal, replay_entries) = if let Some(ref wal_base_dir) = wal_base_dir {
-            std::fs::create_dir_all(wal_base_dir)?;
-
-            let wal_path = wal_base_dir.join("wal.log");
-            let replay_entries = Wal::recover(&wal_path)?;
-            let wal = Some(Wal::open(&wal_path)?);
-            let arrow_wal_dir = wal_base_dir.join("_arrow_wal");
-            let arrow_wal_sync = std::env::var("POTATODB_ARROW_WAL_SYNC")
-                .ok()
-                .unwrap_or_else(|| "always".to_string())
-                .to_ascii_lowercase();
-            let arrow_wal_sync_every_n = std::env::var("POTATODB_ARROW_WAL_SYNC_EVERY_N")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok());
-            let arrow_wal_sync_ms = std::env::var("POTATODB_ARROW_WAL_SYNC_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok());
-            let arrow_wal_scratch_bytes = std::env::var("POTATODB_ARROW_WAL_SCRATCH_BYTES")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(4 * 1024 * 1024);
-
-            let arrow_wal_sync_policy = match arrow_wal_sync.as_str() {
-                "never" | "none" | "off" => potatodb_wal::ArrowWalSyncPolicy::Never,
-                "always" => potatodb_wal::ArrowWalSyncPolicy::Always,
-                "every_n" | "everyn" => potatodb_wal::ArrowWalSyncPolicy::EveryNAppends(
-                    arrow_wal_sync_every_n.unwrap_or(10),
-                ),
-                "every_ms" | "everyms" | "interval" => {
-                    potatodb_wal::ArrowWalSyncPolicy::EveryInterval(Duration::from_millis(
-                        arrow_wal_sync_ms.unwrap_or(10),
-                    ))
-                }
-                _ => {
-                    if let Some(n) = arrow_wal_sync_every_n {
-                        potatodb_wal::ArrowWalSyncPolicy::EveryNAppends(n)
-                    } else if let Some(ms) = arrow_wal_sync_ms {
-                        potatodb_wal::ArrowWalSyncPolicy::EveryInterval(Duration::from_millis(ms))
-                    } else {
-                        potatodb_wal::ArrowWalSyncPolicy::Always
-                    }
-                }
-            };
-
-            let arrow_wal_cfg = potatodb_wal::ArrowWalConfig {
-                sync_policy: arrow_wal_sync_policy,
-                scratch_capacity_bytes: arrow_wal_scratch_bytes,
-            };
-
-            let arrow_wal = Some(ArrowWal::open_with_config(&arrow_wal_dir, arrow_wal_cfg)?);
-            (wal, arrow_wal, replay_entries)
-        } else {
-            (None, None, Vec::new())
-        };
-
-        let max_query_log_entries = std::env::var("POTATODB_QUERY_LOG_MAX")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(200);
-        let wal_checkpoint_threshold_bytes = std::env::var("POTATODB_WAL_CHECKPOINT_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(4 * 1024 * 1024 * 1024);
-        let wal_checkpoint_every_commits = std::env::var("POTATODB_WAL_CHECKPOINT_COMMITS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let wal_checkpoint_interval = std::env::var("POTATODB_WAL_CHECKPOINT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map_or(Duration::from_secs(0), Duration::from_millis);
-        let write_buffer_row_threshold = std::env::var("POTATODB_WRITE_BUFFER_ROWS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(10_000);
-        let write_buffer_byte_threshold = std::env::var("POTATODB_WRITE_BUFFER_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(64 * 1024 * 1024);
-        let write_buffer_time_threshold = std::env::var("POTATODB_WRITE_BUFFER_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map_or(Duration::from_secs(360), Duration::from_millis);
-        let auto_analyze_threshold_rows = std::env::var("POTATODB_AUTO_ANALYZE_ROWS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(10_000);
-        let cdc_capacity = std::env::var("POTATODB_CDC_CAPACITY")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2_000);
+        let OpenedWals {
+            wal,
+            arrow_wal,
+            replay_entries,
+        } = open_wals(wal_base_dir.as_deref())?;
         let current_user = std::env::var("POTATODB_USER").unwrap_or_else(|_| "potatodb".into());
-        let snapshot_retention_ms = std::env::var("POTATODB_SNAPSHOT_RETENTION_MS")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(24 * 60 * 60 * 1000);
-
-        if catalog.users.is_empty() {
-            catalog.users.insert(
-                current_user.clone(),
-                potatodb_catalog::UserDef {
-                    name: current_user.clone(),
-                    password: String::new(),
-                },
-            );
-            catalog.roles.insert(
-                "admin".to_string(),
-                potatodb_catalog::RoleDef {
-                    name: "admin".to_string(),
-                    privileges: vec![potatodb_catalog::Privilege {
-                        kind: "ALL".to_string(),
-                        table: None,
-                    }],
-                },
-            );
-            catalog
-                .user_roles
-                .insert(current_user.clone(), vec!["admin".to_string()]);
-        }
+        seed_default_user(&mut catalog, &current_user);
 
         let cdc_log_path = if data_location == DataLocationKind::Local {
             Some(PathBuf::from(&data_url_normalized).join("_cdc_log.jsonl"))
@@ -943,19 +776,24 @@ impl PotatoDB {
             txn_counter: 1,
             replaying_wal: false,
             query_log: VecDeque::new(),
-            max_query_log_entries,
-            wal_checkpoint_threshold_bytes,
-            wal_checkpoint_every_commits,
-            wal_checkpoint_interval,
+            max_query_log_entries: env_parse("POTATODB_QUERY_LOG_MAX", 200),
+            wal_checkpoint_threshold_bytes: env_parse(
+                "POTATODB_WAL_CHECKPOINT_BYTES",
+                4 * 1024 * 1024 * 1024,
+            ),
+            wal_checkpoint_every_commits: env_parse("POTATODB_WAL_CHECKPOINT_COMMITS", 0),
+            wal_checkpoint_interval: env_parse_opt::<u64>("POTATODB_WAL_CHECKPOINT_MS")
+                .map_or(Duration::from_secs(0), Duration::from_millis),
             wal_commits_since_checkpoint: 0,
             last_wal_checkpoint_at: Instant::now(),
             write_buffer: HashMap::new(),
-            write_buffer_row_threshold,
-            write_buffer_byte_threshold,
-            write_buffer_time_threshold,
+            write_buffer_row_threshold: env_parse("POTATODB_WRITE_BUFFER_ROWS", 10_000),
+            write_buffer_byte_threshold: env_parse("POTATODB_WRITE_BUFFER_BYTES", 64 * 1024 * 1024),
+            write_buffer_time_threshold: env_parse_opt::<u64>("POTATODB_WRITE_BUFFER_MS")
+                .map_or(Duration::from_secs(360), Duration::from_millis),
             temp_table_counter: 0,
             rows_since_analyze: HashMap::new(),
-            auto_analyze_threshold_rows,
+            auto_analyze_threshold_rows: env_parse("POTATODB_AUTO_ANALYZE_ROWS", 10_000),
             pending_analyze_tables: Vec::new(),
             plan_cache: HashMap::new(),
             plan_cache_hits: 0,
@@ -964,11 +802,11 @@ impl PotatoDB {
             fts_inverted_index: HashMap::new(),
             notification_queues: HashMap::new(),
             cdc_log: VecDeque::new(),
-            cdc_capacity,
+            cdc_capacity: env_parse("POTATODB_CDC_CAPACITY", 2_000),
             cdc_log_path,
             current_user,
             snapshots: VecDeque::new(),
-            snapshot_retention_ms,
+            snapshot_retention_ms: env_parse("POTATODB_SNAPSHOT_RETENTION_MS", 24 * 60 * 60 * 1000),
             snapshots_enabled: false,
             auto_compact_file_threshold: 64,
             last_query_metrics: QueryMetrics::default(),
@@ -976,52 +814,67 @@ impl PotatoDB {
             uniqueness_cache: HashMap::new(),
         };
         db.reload_tables().await?;
-        if let Some(path) = &db.cdc_log_path
+        db.load_cdc_log();
+        let _ = db.capture_snapshot().await;
+        db.recover_wals(wal_base_dir.as_deref(), replay_entries)
+            .await?;
+
+        Ok(db)
+    }
+
+    fn load_cdc_log(&mut self) {
+        if let Some(path) = &self.cdc_log_path
             && let Ok(contents) = std::fs::read_to_string(path)
         {
             for line in contents.lines() {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                    db.cdc_log.push_back(CdcEvent {
+                    self.cdc_log.push_back(CdcEvent {
                         table: val["table"].as_str().unwrap_or("").to_string(),
                         op: val["op"].as_str().unwrap_or("").to_string(),
                         timestamp_ms: val["timestamp_ms"].as_i64().unwrap_or(0),
-                        rows: val["rows"].as_u64().unwrap_or(0) as usize,
+                        rows: usize::try_from(val["rows"].as_u64().unwrap_or(0))
+                            .unwrap_or(usize::MAX),
                     });
                 }
             }
-            while db.cdc_log.len() > db.cdc_capacity {
-                let _ = db.cdc_log.pop_front();
+            while self.cdc_log.len() > self.cdc_capacity {
+                let _ = self.cdc_log.pop_front();
             }
         }
-        let _ = db.capture_snapshot().await;
+    }
 
-        if let Some(ref wal_base_dir) = wal_base_dir {
+    async fn recover_wals(
+        &mut self,
+        wal_base_dir: Option<&std::path::Path>,
+        replay_entries: Vec<potatodb_wal::WalEntry>,
+    ) -> Result<(), BoxError> {
+        if let Some(wal_base_dir) = wal_base_dir {
             let arrow_wal_dir = wal_base_dir.join("_arrow_wal");
             let recovered_batches = ArrowWal::recover(&arrow_wal_dir)?;
             if !recovered_batches.is_empty() {
-                db.replaying_wal = true;
+                self.replaying_wal = true;
                 for (table_name, batches) in recovered_batches {
-                    if db.catalog.tables.contains_key(&table_name) {
-                        db.buffer_insert_batches(&table_name, None, batches).await?;
-                        db.flush_table(&table_name).await?;
+                    if self.catalog.tables.contains_key(&table_name) {
+                        self.buffer_insert_batches(&table_name, None, batches)
+                            .await?;
+                        self.flush_table(&table_name).await?;
                     }
                 }
-                db.replaying_wal = false;
+                self.replaying_wal = false;
             }
         }
 
         if !replay_entries.is_empty() {
-            db.replaying_wal = true;
+            self.replaying_wal = true;
             for entry in replay_entries {
-                db.execute(&entry.sql).await?;
+                self.execute(&entry.sql).await?;
             }
-            db.replaying_wal = false;
-            if let Some(wal) = db.wal.as_mut() {
+            self.replaying_wal = false;
+            if let Some(wal) = self.wal.as_mut() {
                 wal.checkpoint()?;
             }
         }
-
-        Ok(db)
+        Ok(())
     }
 
     /// Returns `true` when inside an explicit `BEGIN` transaction.
@@ -1164,9 +1017,12 @@ impl PotatoDB {
             .into_iter()
             .filter(|e| e.location.as_ref().ends_with(".parquet"))
             .map(|e| {
-                now.signed_duration_since(e.last_modified)
-                    .num_seconds()
-                    .max(0) as u64
+                u64::try_from(
+                    now.signed_duration_since(e.last_modified)
+                        .num_seconds()
+                        .max(0),
+                )
+                .unwrap_or(0)
             })
             .max()
             .unwrap_or(0);
@@ -1226,7 +1082,7 @@ impl PotatoDB {
                     && let Ok(reader) = SerializedFileReader::new(file)
                 {
                     let pq_meta = reader.metadata();
-                    row_count = Some(pq_meta.file_metadata().num_rows() as u64);
+                    row_count = u64::try_from(pq_meta.file_metadata().num_rows()).ok();
                     collect_minmax_from_parquet(pq_meta, &mut min_values, &mut max_values);
                 }
             }
@@ -1470,20 +1326,23 @@ impl PotatoDB {
         let mem = MemTable::try_new(schema, vec![buffered.batches])?;
         self.ctx.register_table(&tmp_name, Arc::new(mem))?;
 
-        let insert_sql = if let Some(cols) = buffered.columns.as_ref() {
-            if cols.is_empty() {
-                format!("INSERT INTO \"{table_name}\" SELECT * FROM \"{tmp_name}\"")
-            } else {
-                let cols_sql = cols
-                    .iter()
-                    .map(|c| format!("\"{c}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("INSERT INTO \"{table_name}\" ({cols_sql}) SELECT * FROM \"{tmp_name}\"")
-            }
-        } else {
-            format!("INSERT INTO \"{table_name}\" SELECT * FROM \"{tmp_name}\"")
-        };
+        let insert_sql = buffered.columns.as_ref().map_or_else(
+            || format!("INSERT INTO \"{table_name}\" SELECT * FROM \"{tmp_name}\""),
+            |cols| {
+                if cols.is_empty() {
+                    format!("INSERT INTO \"{table_name}\" SELECT * FROM \"{tmp_name}\"")
+                } else {
+                    let cols_sql = cols
+                        .iter()
+                        .map(|c| format!("\"{c}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "INSERT INTO \"{table_name}\" ({cols_sql}) SELECT * FROM \"{tmp_name}\""
+                    )
+                }
+            },
+        );
 
         let write_result = self.ctx.sql(&insert_sql).await?.collect().await.map(|_| ());
         let _ = self.ctx.deregister_table(&tmp_name);
@@ -1529,7 +1388,7 @@ impl PotatoDB {
             return Ok(());
         }
         let indexes = self.catalog.indexes_for_table(table_name);
-        let order_clause = if let Some(idx) = indexes.first() {
+        let order_clause = indexes.first().map_or_else(String::new, |idx| {
             let parts: Vec<String> = idx
                 .columns
                 .iter()
@@ -1542,9 +1401,7 @@ impl PotatoDB {
                 })
                 .collect();
             format!(" ORDER BY {}", parts.join(", "))
-        } else {
-            String::new()
-        };
+        });
         let select_sql = format!("SELECT * FROM \"{table_name}\"{order_clause}");
         let df = self.ctx.sql(&select_sql).await?;
         let schema = Arc::new(df.schema().as_arrow().clone());
@@ -2388,22 +2245,50 @@ impl PotatoDB {
             let result = self.execute_as_of_timestamp(&effective_sql, ts).await;
             return self.finalize_query(sql, started_at, result);
         }
-        if !effective_sql
-            .trim_start()
-            .to_uppercase()
-            .starts_with("CREATE FUNCTION ")
-            && !effective_sql
-                .trim_start()
-                .to_uppercase()
-                .starts_with("DROP FUNCTION ")
-        {
+        let eff_upper = effective_sql.trim_start().to_uppercase();
+        if !eff_upper.starts_with("CREATE FUNCTION ") && !eff_upper.starts_with("DROP FUNCTION ") {
             effective_sql = expand_user_defined_functions(&effective_sql, &self.catalog.udfs)?;
         }
         effective_sql = rewrite_fulltext_match_sql(&effective_sql, &self.fulltext_indexes);
         let sql = effective_sql.as_str();
-
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_uppercase();
+
+        if let Some(result) = self.try_handle_special_command(trimmed, &upper).await? {
+            return self.finalize_query(sql, started_at, Ok(result));
+        }
+
+        self.enforce_access(trimmed)?;
+
+        if let Some(result) = self.try_handle_admin_command(trimmed, &upper).await? {
+            return self.finalize_query(sql, started_at, Ok(result));
+        }
+
+        let dialect = PostgreSqlDialect {};
+        let Ok(statements) = Parser::parse_sql(&dialect, sql) else {
+            let result = self.handle_unparsed_sql(sql, trimmed, &upper).await;
+            return self.finalize_query(sql, started_at, result);
+        };
+
+        if statements.len() != 1 {
+            return self.finalize_query(
+                sql,
+                started_at,
+                Err("Expected exactly one SQL statement".into()),
+            );
+        }
+
+        let stmt = &statements[0];
+        let result = self.execute_parsed_statement(sql, stmt).await;
+        self.finish_statement(stmt, result.is_ok()).await?;
+        self.finalize_query(sql, started_at, result)
+    }
+
+    async fn try_handle_special_command(
+        &mut self,
+        trimmed: &str,
+        upper: &str,
+    ) -> Result<Option<QueryResult>, BoxError> {
         if upper == "FLUSH" || upper.starts_with("FLUSH ") {
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
             let flushed = if tokens.len() == 1 {
@@ -2429,11 +2314,9 @@ impl PotatoDB {
                 .flush_if_dirty()
                 .await
                 .map_err(Error::catalog)?;
-            return self.finalize_query(
-                sql,
-                started_at,
-                Ok(QueryResult::Message(format!("{flushed} row(s) flushed."))),
-            );
+            return Ok(Some(QueryResult::Message(format!(
+                "{flushed} row(s) flushed."
+            ))));
         }
 
         if !upper.starts_with("INSERT ") {
@@ -2446,312 +2329,243 @@ impl PotatoDB {
                 || upper.starts_with("GRANT ")
                 || upper.starts_with("REVOKE ");
             if !needs_no_flush {
-                self.flush_buffered_for_sql(&upper).await?;
+                self.flush_buffered_for_sql(upper).await?;
             }
         }
 
         if upper.starts_with("SELECT ") && upper.contains("FROM POTATODB_CDC") {
-            let result = self.handle_select_cdc(trimmed);
-            return self.finalize_query(sql, started_at, result);
+            return Ok(Some(self.handle_select_cdc(trimmed)?));
         }
         if upper.starts_with("SELECT ") && upper.contains("FROM POTATODB_SYSTEM_STATUS") {
-            let result = self.handle_select_system_status();
-            return self.finalize_query(sql, started_at, result);
+            return Ok(Some(self.handle_select_system_status()?));
         }
-
         if upper.contains("PG_CATALOG.")
             || upper.contains("PG_TYPE")
             || upper.contains("PG_CLASS")
             || upper.contains("PG_NAMESPACE")
             || upper.contains("PG_ATTRIBUTE")
         {
-            let result = self.handle_pg_catalog_query(trimmed);
-            return self.finalize_query(sql, started_at, result);
+            return Ok(Some(self.handle_pg_catalog_query(trimmed)?));
         }
 
-        if upper.starts_with("CREATE FUNCTION ") {
-            let result = self.handle_create_function(trimmed).await;
-            if result.is_ok() {
-                self.wal_finish_autocommit(true)?;
-            }
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
+        let (result, wal_commit) = if upper.starts_with("CREATE FUNCTION ") {
+            (self.handle_create_function(trimmed).await, true)
+        } else if upper.starts_with("DROP FUNCTION ") {
+            (self.handle_drop_function(trimmed).await, true)
+        } else if upper.starts_with("CREATE MIGRATION ") {
+            (self.handle_create_migration(trimmed).await, true)
+        } else if upper == "MIGRATE" || upper.starts_with("MIGRATE ") {
+            (self.handle_migrate(trimmed).await, true)
+        } else {
+            return self.try_handle_extension_command(trimmed, upper).await;
+        };
+        let value = result?;
+        if wal_commit {
+            self.wal_finish_autocommit(true)?;
         }
-        if upper.starts_with("DROP FUNCTION ") {
-            let result = self.handle_drop_function(trimmed).await;
-            if result.is_ok() {
-                self.wal_finish_autocommit(true)?;
-            }
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
+        self.catalog
+            .flush_if_dirty()
+            .await
+            .map_err(Error::catalog)?;
+        Ok(Some(value))
+    }
 
-        if upper.starts_with("CREATE USER ") {
-            let result = self.handle_create_user(trimmed).await;
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("CREATE ROLE ") {
-            let result = self.handle_create_role(trimmed).await;
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("GRANT ") {
-            let result = self.handle_grant(trimmed).await;
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("REVOKE ") {
-            let result = self.handle_revoke(trimmed).await;
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("LISTEN ") {
-            let result = self.handle_listen(trimmed);
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("NOTIFY ") {
-            let result = self.handle_notify(trimmed);
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("CREATE PROCEDURE ") {
-            let result = self.handle_create_procedure(trimmed);
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("CALL ") {
-            let result = self.handle_call_procedure(trimmed).await;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("DO $$") {
-            let result = self.handle_do_block(trimmed).await;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("CREATE FULLTEXT INDEX ") {
-            let result = self.handle_create_fulltext_index(trimmed).await;
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("CREATE TRIGGER ") {
-            let result = self.handle_create_trigger(trimmed).await;
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("DROP TRIGGER ") {
-            let result = self.handle_drop_trigger(trimmed).await;
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("SAVEPOINT ") {
+    async fn try_handle_extension_command(
+        &mut self,
+        trimmed: &str,
+        upper: &str,
+    ) -> Result<Option<QueryResult>, BoxError> {
+        let (result, flush_catalog) = if upper.starts_with("CREATE USER ") {
+            (self.handle_create_user(trimmed).await, true)
+        } else if upper.starts_with("CREATE ROLE ") {
+            (self.handle_create_role(trimmed).await, true)
+        } else if upper.starts_with("GRANT ") {
+            (self.handle_grant(trimmed).await, true)
+        } else if upper.starts_with("REVOKE ") {
+            (self.handle_revoke(trimmed).await, true)
+        } else if upper.starts_with("CREATE FULLTEXT INDEX ") {
+            (self.handle_create_fulltext_index(trimmed).await, true)
+        } else if upper.starts_with("CREATE TRIGGER ") {
+            (self.handle_create_trigger(trimmed).await, true)
+        } else if upper.starts_with("DROP TRIGGER ") {
+            (self.handle_drop_trigger(trimmed).await, true)
+        } else if upper.starts_with("LISTEN ") {
+            (self.handle_listen(trimmed), false)
+        } else if upper.starts_with("NOTIFY ") {
+            (self.handle_notify(trimmed), false)
+        } else if upper.starts_with("CREATE PROCEDURE ") {
+            (self.handle_create_procedure(trimmed), false)
+        } else if upper.starts_with("CALL ") {
+            (self.handle_call_procedure(trimmed).await, false)
+        } else if upper.starts_with("DO $$") {
+            (self.handle_do_block(trimmed).await, false)
+        } else if upper.starts_with("SAVEPOINT ") {
             let name = trimmed["SAVEPOINT ".len()..].trim().trim_matches('"');
-            let result = self.handle_savepoint(name).await;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("ROLLBACK TO ") {
+            (self.handle_savepoint(name).await, false)
+        } else if upper.starts_with("ROLLBACK TO ") {
             let rest = trimmed["ROLLBACK TO ".len()..].trim();
             let name = rest
                 .strip_prefix("SAVEPOINT ")
                 .unwrap_or(rest)
                 .trim()
                 .trim_matches('"');
-            let result = self.handle_rollback_to(name).await;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("RELEASE SAVEPOINT ") || upper.starts_with("RELEASE ") {
-            let name = if upper.starts_with("RELEASE SAVEPOINT ") {
-                trimmed["RELEASE SAVEPOINT ".len()..]
-                    .trim()
-                    .trim_matches('"')
+            (self.handle_rollback_to(name).await, false)
+        } else if upper.starts_with("RELEASE SAVEPOINT ") || upper.starts_with("RELEASE ") {
+            let prefix_len = if upper.starts_with("RELEASE SAVEPOINT ") {
+                "RELEASE SAVEPOINT ".len()
             } else {
-                trimmed["RELEASE ".len()..].trim().trim_matches('"')
+                "RELEASE ".len()
             };
-            let result = self.handle_release_savepoint(name);
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("CREATE MIGRATION ") {
-            let result = self.handle_create_migration(trimmed).await;
-            if result.is_ok() {
-                self.wal_finish_autocommit(true)?;
-            }
+            let name = trimmed[prefix_len..].trim().trim_matches('"');
+            (self.handle_release_savepoint(name), false)
+        } else if upper.starts_with("ADD REPLICA ") {
+            (self.handle_add_replica(trimmed), false)
+        } else if upper.starts_with("REMOVE REPLICA ") {
+            (self.handle_remove_replica(trimmed), false)
+        } else {
+            return Ok(None);
+        };
+        let value = result?;
+        if flush_catalog {
             self.catalog
                 .flush_if_dirty()
                 .await
                 .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
         }
-        if upper == "MIGRATE" || upper.starts_with("MIGRATE ") {
-            let result = self.handle_migrate(trimmed).await;
-            if result.is_ok() {
-                self.wal_finish_autocommit(true)?;
-            }
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("ADD REPLICA ") {
-            let result = self.handle_add_replica(trimmed);
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("REMOVE REPLICA ") {
-            let result = self.handle_remove_replica(trimmed);
-            return self.finalize_query(sql, started_at, result);
-        }
+        Ok(Some(value))
+    }
 
-        self.enforce_access(trimmed)?;
-
-        if upper.starts_with("TRUNCATE ") {
+    async fn try_handle_admin_command(
+        &mut self,
+        trimmed: &str,
+        upper: &str,
+    ) -> Result<Option<QueryResult>, BoxError> {
+        let (result, wal_commit) = if upper.starts_with("TRUNCATE ") {
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-            let table_name = if tokens
-                .get(1)
-                .is_some_and(|t| t.eq_ignore_ascii_case("TABLE"))
-            {
-                tokens
-                    .get(2)
-                    .copied()
-                    .ok_or("TRUNCATE requires a table name")?
-            } else {
+            let idx = usize::from(
                 tokens
                     .get(1)
-                    .copied()
-                    .ok_or("TRUNCATE requires a table name")?
-            };
-            let result = self.handle_truncate(table_name.trim_matches('"')).await;
-            if result.is_ok() {
-                self.wal_finish_autocommit(true)?;
-            }
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper.starts_with("REFRESH MATERIALIZED VIEW ") {
+                    .is_some_and(|t| t.eq_ignore_ascii_case("TABLE")),
+            ) + 1;
+            let table_name = tokens
+                .get(idx)
+                .copied()
+                .ok_or("TRUNCATE requires a table name")?;
+            (
+                self.handle_truncate(table_name.trim_matches('"')).await,
+                true,
+            )
+        } else if upper.starts_with("REFRESH MATERIALIZED VIEW ") {
             let view_name = trimmed
                 .split_whitespace()
                 .nth(3)
                 .ok_or("REFRESH MATERIALIZED VIEW requires a view name")?
                 .trim_matches('"');
-            let result = self.handle_refresh_materialized_view(view_name).await;
-            if result.is_ok() {
-                self.wal_finish_autocommit(true)?;
-            }
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-        if upper == "CHECKPOINT" || upper == "CHECKPOINT;" {
-            let result = self.handle_checkpoint();
-            self.catalog
-                .flush_if_dirty()
-                .await
-                .map_err(Error::catalog)?;
-            return self.finalize_query(sql, started_at, result);
-        }
-
-        let dialect = PostgreSqlDialect {};
-        let Ok(statements) = Parser::parse_sql(&dialect, sql) else {
-            if upper.starts_with("VACUUM ") || upper == "VACUUM" {
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                let (table_name, do_analyze) = if parts.len() >= 3
-                    && parts.get(1).map(|s| s.to_uppercase()) == Some("ANALYZE".into())
-                {
-                    (parts.get(2).map_or("", |s| s.trim_matches('"')), true)
-                } else if parts.len() >= 2 {
-                    (parts.get(1).map_or("", |s| s.trim_matches('"')), false)
-                } else {
-                    return self.finalize_query(
-                        sql,
-                        started_at,
-                        Err("VACUUM requires a table name".into()),
-                    );
-                };
-                if table_name.is_empty() {
-                    return self.finalize_query(
-                        sql,
-                        started_at,
-                        Err("VACUUM requires a table name".into()),
-                    );
-                }
-                let vac_result = self.handle_vacuum(table_name).await;
-                let result = if do_analyze {
-                    match vac_result {
-                        Ok(QueryResult::Message(vac_msg)) => {
-                            match self.handle_analyze(table_name).await {
-                                Ok(QueryResult::Message(analyze_msg)) => {
-                                    Ok(QueryResult::Message(format!("{vac_msg} {analyze_msg}")))
-                                }
-                                other => other,
-                            }
-                        }
-                        other => other,
-                    }
-                } else {
-                    vac_result
-                };
-                self.catalog
-                    .flush_if_dirty()
-                    .await
-                    .map_err(Error::catalog)?;
-                return self.finalize_query(sql, started_at, result);
-            }
-            if upper.starts_with("ANALYZE ") || upper == "ANALYZE" {
-                let table_name = trimmed
-                    .split_whitespace()
-                    .nth(1)
-                    .ok_or("ANALYZE requires a table name")?;
-                let result = self.handle_analyze(table_name).await;
-                self.catalog
-                    .flush_if_dirty()
-                    .await
-                    .map_err(Error::catalog)?;
-                return self.finalize_query(sql, started_at, result);
-            }
-            let batches = self.collect_with_plan_cache(sql).await?;
-            return self.finalize_query(sql, started_at, Ok(QueryResult::Records(batches)));
+            (self.handle_refresh_materialized_view(view_name).await, true)
+        } else if upper == "CHECKPOINT" || upper == "CHECKPOINT;" {
+            (self.handle_checkpoint(), false)
+        } else {
+            return Ok(None);
         };
-
-        if statements.len() != 1 {
-            return self.finalize_query(
-                sql,
-                started_at,
-                Err("Expected exactly one SQL statement".into()),
-            );
+        let value = result?;
+        if wal_commit {
+            self.wal_finish_autocommit(true)?;
         }
+        self.catalog
+            .flush_if_dirty()
+            .await
+            .map_err(Error::catalog)?;
+        Ok(Some(value))
+    }
 
-        let result = match &statements[0] {
-            Statement::StartTransaction { .. } => self.handle_begin().await,
-            Statement::Commit { .. } => self.handle_commit().await,
-            Statement::Rollback { .. } => self.handle_rollback().await,
+    async fn handle_unparsed_sql(
+        &mut self,
+        sql: &str,
+        trimmed: &str,
+        upper: &str,
+    ) -> Result<QueryResult, BoxError> {
+        if upper.starts_with("VACUUM ") || upper == "VACUUM" {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            let (table_name, do_analyze) = if parts.len() >= 3
+                && parts
+                    .get(1)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ANALYZE"))
+            {
+                (parts.get(2).map_or("", |s| s.trim_matches('"')), true)
+            } else if parts.len() >= 2 {
+                (parts.get(1).map_or("", |s| s.trim_matches('"')), false)
+            } else {
+                return Err("VACUUM requires a table name".into());
+            };
+            if table_name.is_empty() {
+                return Err("VACUUM requires a table name".into());
+            }
+            let vac_result = self.handle_vacuum(table_name).await;
+            let result = if do_analyze {
+                match vac_result {
+                    Ok(QueryResult::Message(vac_msg)) => {
+                        match self.handle_analyze(table_name).await {
+                            Ok(QueryResult::Message(analyze_msg)) => {
+                                Ok(QueryResult::Message(format!("{vac_msg} {analyze_msg}")))
+                            }
+                            other => other,
+                        }
+                    }
+                    other => other,
+                }
+            } else {
+                vac_result
+            };
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
+            return result;
+        }
+        if upper.starts_with("ANALYZE ") || upper == "ANALYZE" {
+            let table_name = trimmed
+                .split_whitespace()
+                .nth(1)
+                .ok_or("ANALYZE requires a table name")?;
+            let result = self.handle_analyze(table_name).await;
+            self.catalog
+                .flush_if_dirty()
+                .await
+                .map_err(Error::catalog)?;
+            return result;
+        }
+        let batches = self.collect_with_plan_cache(sql).await?;
+        Ok(QueryResult::Records(batches))
+    }
+
+    async fn handle_drop_statement(
+        &mut self,
+        sql: &str,
+        object_type: &ObjectType,
+        names: &[sqlparser::ast::ObjectName],
+        if_exists: bool,
+    ) -> Result<QueryResult, BoxError> {
+        let name = names
+            .first()
+            .map_or_default(std::string::ToString::to_string);
+        match object_type {
+            ObjectType::Table => self.handle_drop_table(&name, if_exists).await,
+            ObjectType::Index => self.handle_drop_index(&name, if_exists).await,
+            ObjectType::View => self.handle_drop_view(&name, if_exists).await,
+            ObjectType::Sequence => self.handle_drop_sequence(&name, if_exists).await,
+            _ => {
+                let batches = self.collect_with_plan_cache(sql).await?;
+                Ok(QueryResult::Records(batches))
+            }
+        }
+    }
+
+    async fn try_execute_ddl_statement(
+        &mut self,
+        sql: &str,
+        stmt: &Statement,
+    ) -> Option<Result<QueryResult, BoxError>> {
+        let res = match stmt {
             Statement::CreateTable(create) => self.handle_create_table(create).await,
             Statement::CreateIndex(create_idx) => self.handle_create_index(create_idx).await,
             Statement::CreateSequence {
@@ -2763,50 +2577,51 @@ impl PotatoDB {
                 self.handle_create_sequence(&name.to_string(), *if_not_exists, sequence_options)
                     .await
             }
+            Statement::CreateView {
+                name,
+                query,
+                materialized,
+                or_replace,
+                ..
+            } => {
+                self.handle_create_view(&name.to_string(), query, *or_replace, *materialized)
+                    .await
+            }
+            Statement::AlterTable {
+                name,
+                operations,
+                if_exists,
+                ..
+            } => {
+                self.handle_alter_table(sql, &name.to_string(), operations, *if_exists)
+                    .await
+            }
             Statement::Drop {
-                object_type: ObjectType::Table,
+                object_type,
                 names,
                 if_exists,
                 ..
             } => {
-                let name = names
-                    .first()
-                    .map_or_default(std::string::ToString::to_string);
-                self.handle_drop_table(&name, *if_exists).await
+                self.handle_drop_statement(sql, object_type, names, *if_exists)
+                    .await
             }
-            Statement::Drop {
-                object_type: ObjectType::Index,
-                names,
-                if_exists,
-                ..
-            } => {
-                let name = names
-                    .first()
-                    .map_or_default(std::string::ToString::to_string);
-                self.handle_drop_index(&name, *if_exists).await
-            }
-            Statement::Drop {
-                object_type: ObjectType::View,
-                names,
-                if_exists,
-                ..
-            } => {
-                let name = names
-                    .first()
-                    .map_or_default(std::string::ToString::to_string);
-                self.handle_drop_view(&name, *if_exists).await
-            }
-            Statement::Drop {
-                object_type: ObjectType::Sequence,
-                names,
-                if_exists,
-                ..
-            } => {
-                let name = names
-                    .first()
-                    .map_or_default(std::string::ToString::to_string);
-                self.handle_drop_sequence(&name, *if_exists).await
-            }
+            _ => return None,
+        };
+        Some(res)
+    }
+
+    async fn execute_parsed_statement(
+        &mut self,
+        sql: &str,
+        stmt: &Statement,
+    ) -> Result<QueryResult, BoxError> {
+        if let Some(res) = self.try_execute_ddl_statement(sql, stmt).await {
+            return res;
+        }
+        match stmt {
+            Statement::StartTransaction { .. } => self.handle_begin().await,
+            Statement::Commit { .. } => self.handle_commit().await,
+            Statement::Rollback { .. } => self.handle_rollback().await,
             Statement::Delete(delete) => self.handle_delete(sql, delete).await,
             Statement::Update {
                 table,
@@ -2825,25 +2640,6 @@ impl PotatoDB {
                 clauses,
                 ..
             } => self.handle_merge(table, source, on, clauses).await,
-            Statement::AlterTable {
-                name,
-                operations,
-                if_exists,
-                ..
-            } => {
-                self.handle_alter_table(sql, &name.to_string(), operations, *if_exists)
-                    .await
-            }
-            Statement::CreateView {
-                name,
-                query,
-                materialized,
-                or_replace,
-                ..
-            } => {
-                self.handle_create_view(&name.to_string(), query, *or_replace, *materialized)
-                    .await
-            }
             Statement::Prepare {
                 name, statement, ..
             } => {
@@ -2859,8 +2655,7 @@ impl PotatoDB {
                 self.handle_execute_prepared(&stmt_name, parameters).await
             }
             Statement::Copy { .. } => {
-                let upper = sql.to_uppercase();
-                if upper.contains(" FROM ") {
+                if sql.to_uppercase().contains(" FROM ") {
                     self.handle_copy_from(sql).await
                 } else {
                     self.handle_copy_to(sql).await
@@ -2886,10 +2681,16 @@ impl PotatoDB {
                 let batches = self.collect_with_plan_cache(sql).await?;
                 Ok(QueryResult::Records(batches))
             }
-        };
+        }
+    }
 
+    async fn finish_statement(
+        &mut self,
+        stmt: &Statement,
+        succeeded: bool,
+    ) -> Result<(), BoxError> {
         let is_mutating = matches!(
-            &statements[0],
+            stmt,
             Statement::CreateTable(_)
                 | Statement::CreateIndex(_)
                 | Statement::CreateSequence { .. }
@@ -2908,9 +2709,8 @@ impl PotatoDB {
                 }
                 | Statement::Copy { .. }
         );
-
         let force_wal_checkpoint = matches!(
-            &statements[0],
+            stmt,
             Statement::CreateTable(_)
                 | Statement::CreateIndex(_)
                 | Statement::CreateSequence { .. }
@@ -2926,8 +2726,8 @@ impl PotatoDB {
                 }
         );
 
-        if is_mutating && result.is_ok() {
-            let mutated_table = extract_mutated_table(&statements[0]);
+        if is_mutating && succeeded {
+            let mutated_table = extract_mutated_table(stmt);
             self.evict_plan_cache(mutated_table.as_deref());
             self.wal_finish_autocommit(force_wal_checkpoint)?;
             if self.snapshots_enabled {
@@ -2939,7 +2739,7 @@ impl PotatoDB {
             .flush_if_dirty()
             .await
             .map_err(Error::catalog)?;
-        self.finalize_query(sql, started_at, result)
+        Ok(())
     }
 
     /// Streaming variant of [`execute`](Self::execute).
@@ -3501,7 +3301,8 @@ impl PotatoDB {
                 Field::new("oid", DataType::Int32, false),
                 Field::new("relname", DataType::Utf8, false),
             ]));
-            let oids: Vec<i32> = (1..=table_names.len() as i32).collect();
+            let max_oid = i32::try_from(table_names.len()).unwrap_or(i32::MAX);
+            let oids: Vec<i32> = (1..=max_oid).collect();
             let oid_arr = Int32Array::from(oids);
             let name_arr = StringArray::from(table_names);
             let batch = RecordBatch::try_new(schema, vec![Arc::new(oid_arr), Arc::new(name_arr)])?;
@@ -3526,7 +3327,7 @@ impl PotatoDB {
                 for (idx, col) in meta.columns.iter().enumerate() {
                     attrelids.push(rel_oid);
                     attnames.push(col.name.clone());
-                    attnums.push((idx + 1) as i32);
+                    attnums.push(i32::try_from(idx + 1).unwrap_or(i32::MAX));
                     atttypids.push(sql_type_to_pg_oid(&col.data_type));
                 }
             }
@@ -3712,17 +3513,16 @@ impl PotatoDB {
             let mut vars: HashMap<String, String> = HashMap::new();
 
             // Parse DECLARE/BEGIN/END structure
-            let (declare_section, exec_section) = if let Some(begin_idx) = find_ci(&body, "BEGIN") {
-                let declare = body[..begin_idx].trim();
-                let mut exec = body[begin_idx + 5..].trim();
-                // Strip trailing END if present (END; or END $$)
-                if let Some(end_idx) = exec.to_uppercase().rfind("END") {
-                    exec = exec[..end_idx].trim();
-                }
-                (declare, exec)
-            } else {
-                ("", body.as_str())
-            };
+            let (declare_section, exec_section) =
+                find_ci(&body, "BEGIN").map_or(("", body.as_str()), |begin_idx| {
+                    let declare = body[..begin_idx].trim();
+                    let mut exec = body[begin_idx + 5..].trim();
+                    // Strip trailing END if present (END; or END $$)
+                    if let Some(end_idx) = exec.to_uppercase().rfind("END") {
+                        exec = exec[..end_idx].trim();
+                    }
+                    (declare, exec)
+                });
 
             // Parse DECLARE section: var_name TYPE := value; or var_name TYPE;
             if !declare_section.is_empty() {
@@ -4296,27 +4096,7 @@ impl PotatoDB {
             .ok_or_else(|| format!("Table '{table_name}' does not exist"))?
             .clone();
 
-        let index_columns: Vec<IndexColumn> = create
-            .columns
-            .iter()
-            .map(|ob| {
-                let col_name = ob.column.expr.to_string();
-                if !table_meta.columns.iter().any(|c| c.name == col_name) {
-                    return Err(
-                        format!("Column '{col_name}' does not exist in '{table_name}'").into(),
-                    );
-                }
-                Ok(IndexColumn {
-                    name: col_name,
-                    ascending: ob.column.options.asc.unwrap_or(true),
-                })
-            })
-            .collect::<Result<Vec<_>, BoxError>>()?;
-
-        if index_columns.is_empty() {
-            return Err("Index requires at least one column".into());
-        }
-
+        let index_columns = resolve_index_columns(create, &table_name, &table_meta)?;
         self.wal_append_pending(&create.to_string())?;
         self.backup_table_for_txn(&table_name).await?;
 
@@ -4331,13 +4111,10 @@ impl PotatoDB {
             })
             .collect::<Vec<_>>()
             .join(", ");
-
         let sort_sql = format!("SELECT * FROM \"{table_name}\" ORDER BY {order_clause}");
         let df = self.ctx.sql(&sort_sql).await?;
         let schema = Arc::new(df.schema().as_arrow().clone());
         let sorted_batches = df.collect().await?;
-        let has_data =
-            !sorted_batches.is_empty() && sorted_batches.iter().any(|b| b.num_rows() > 0);
 
         self.ctx.deregister_table(&table_name)?;
         self.delete_parquet_files(&table_name).await?;
@@ -4348,42 +4125,19 @@ impl PotatoDB {
                 idx.logical_only = true;
             }
         }
-        let index_def = IndexDef {
-            name: index_name.clone(),
-            table_name: table_name.clone(),
-            columns: index_columns,
-            logical_only: false,
-            primary: true,
-        };
         self.catalog
-            .add_index(index_def)
+            .add_index(IndexDef {
+                name: index_name.clone(),
+                table_name: table_name.clone(),
+                columns: index_columns,
+                logical_only: false,
+                primary: true,
+            })
             .await
             .map_err(Error::catalog)?;
 
-        let table_schema = columns_to_schema(&table_meta.columns)?;
-        if self.is_local_disk() {
-            std::fs::create_dir_all(&table_meta.path)?;
-        }
-        self.register_listing_table(
-            &table_name,
-            table_schema,
-            &table_meta.path,
-            &table_meta.partition_columns,
-        )
-        .await?;
-
-        if has_data {
-            let mem = MemTable::try_new(schema, vec![sorted_batches])?;
-            self.ctx.register_table("__potato_idx_tmp", Arc::new(mem))?;
-            self.ctx
-                .sql(&format!(
-                    "INSERT INTO \"{table_name}\" SELECT * FROM __potato_idx_tmp"
-                ))
-                .await?
-                .collect()
-                .await?;
-            self.ctx.deregister_table("__potato_idx_tmp")?;
-        }
+        self.reload_and_insert_batches(&table_name, &table_meta, schema, sorted_batches)
+            .await?;
 
         let col_list = create
             .columns
@@ -4395,6 +4149,41 @@ impl PotatoDB {
         Ok(QueryResult::Message(format!(
             "Index '{index_name}' created on '{table_name}' ({col_list})."
         )))
+    }
+
+    async fn reload_and_insert_batches(
+        &self,
+        table_name: &str,
+        table_meta: &TableMeta,
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> Result<(), BoxError> {
+        let has_data = !batches.is_empty() && batches.iter().any(|b| b.num_rows() > 0);
+        let table_schema = columns_to_schema(&table_meta.columns)?;
+        if self.is_local_disk() {
+            std::fs::create_dir_all(&table_meta.path)?;
+        }
+        self.register_listing_table(
+            table_name,
+            table_schema,
+            &table_meta.path,
+            &table_meta.partition_columns,
+        )
+        .await?;
+
+        if has_data {
+            let mem = MemTable::try_new(schema, vec![batches])?;
+            self.ctx.register_table("__potato_idx_tmp", Arc::new(mem))?;
+            self.ctx
+                .sql(&format!(
+                    "INSERT INTO \"{table_name}\" SELECT * FROM __potato_idx_tmp"
+                ))
+                .await?
+                .collect()
+                .await?;
+            self.ctx.deregister_table("__potato_idx_tmp")?;
+        }
+        Ok(())
     }
 
     /// Handles `DROP TABLE`.
@@ -4642,37 +4431,8 @@ impl PotatoDB {
     ///
     /// Uses copy-on-write: selects surviving rows, rewrites the table.
     /// Not allowed inside an explicit transaction.
-    async fn handle_delete(
-        &mut self,
-        sql: &str,
-        delete: &sqlparser::ast::Delete,
-    ) -> Result<QueryResult, BoxError> {
-        let table_name = extract_delete_table_name(delete)?;
-        let before_triggers: Vec<String> = self
-            .catalog
-            .triggers
-            .values()
-            .filter(|t| t.table == table_name && t.event == "DELETE" && t.timing == "BEFORE")
-            .map(|t| t.body.clone())
-            .collect();
-        for body in before_triggers {
-            let _ = self.execute(&body).await;
-        }
-        let returning_clause = extract_returning_clause(sql);
-
-        if !self.catalog.tables.contains_key(&table_name) {
-            return Err(format!("Table '{table_name}' does not exist").into());
-        }
-
-        self.wal_append_pending(&delete.to_string())?;
-        self.backup_table_for_txn(&table_name).await?;
-
-        let delete_filter = delete
-            .selection
-            .as_ref()
-            .map_or_else(|| "TRUE".to_string(), std::string::ToString::to_string);
-        let fk_actions: Vec<(String, String, String, String)> = self
-            .catalog
+    fn collect_fk_delete_actions(&self, table_name: &str) -> Vec<(String, String, String, String)> {
+        self.catalog
             .tables
             .iter()
             .flat_map(|(child_table, meta)| {
@@ -4684,7 +4444,7 @@ impl PotatoDB {
                         on_delete,
                         ..
                     } = c
-                        && ref_table == &table_name
+                        && ref_table == table_name
                         && columns.len() == 1
                         && ref_columns.len() == 1
                     {
@@ -4698,13 +4458,20 @@ impl PotatoDB {
                     None
                 })
             })
-            .collect();
-        for (child_table, fk_col, ref_col, on_delete) in fk_actions {
+            .collect()
+    }
+
+    async fn apply_foreign_key_on_delete(
+        &mut self,
+        table_name: &str,
+        delete_filter: &str,
+    ) -> Result<(), BoxError> {
+        for (child_table, fk_col, ref_col, on_delete) in self.collect_fk_delete_actions(table_name)
+        {
             let key_sql = format!(
                 "SELECT DISTINCT \"{ref_col}\" FROM \"{table_name}\" WHERE ({delete_filter}) AND \"{ref_col}\" IS NOT NULL"
             );
-            let key_df = self.ctx.sql(&key_sql).await?;
-            let key_batches = key_df.collect().await?;
+            let key_batches = self.ctx.sql(&key_sql).await?.collect().await?;
             let mut key_values: Vec<String> = Vec::new();
             for batch in &key_batches {
                 if batch.num_columns() == 0 {
@@ -4721,10 +4488,8 @@ impl PotatoDB {
             let ref_sql = format!(
                 "SELECT COUNT(*) AS c FROM \"{child_table}\" WHERE \"{fk_col}\" IN ({key_list})"
             );
-            let ref_df = self.ctx.sql(&ref_sql).await?;
-            let ref_batches = ref_df.collect().await?;
-            let refs = scalar_count(&ref_batches);
-            if refs <= 0 {
+            let ref_batches = self.ctx.sql(&ref_sql).await?.collect().await?;
+            if scalar_count(&ref_batches) <= 0 {
                 continue;
             }
             match on_delete.to_uppercase().as_str() {
@@ -4774,6 +4539,40 @@ impl PotatoDB {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn handle_delete(
+        &mut self,
+        sql: &str,
+        delete: &sqlparser::ast::Delete,
+    ) -> Result<QueryResult, BoxError> {
+        let table_name = extract_delete_table_name(delete)?;
+        let before_triggers: Vec<String> = self
+            .catalog
+            .triggers
+            .values()
+            .filter(|t| t.table == table_name && t.event == "DELETE" && t.timing == "BEFORE")
+            .map(|t| t.body.clone())
+            .collect();
+        for body in before_triggers {
+            let _ = self.execute(&body).await;
+        }
+        let returning_clause = extract_returning_clause(sql);
+
+        if !self.catalog.tables.contains_key(&table_name) {
+            return Err(format!("Table '{table_name}' does not exist").into());
+        }
+
+        self.wal_append_pending(&delete.to_string())?;
+        self.backup_table_for_txn(&table_name).await?;
+
+        let delete_filter = delete
+            .selection
+            .as_ref()
+            .map_or_else(|| "TRUE".to_string(), std::string::ToString::to_string);
+        self.apply_foreign_key_on_delete(&table_name, &delete_filter)
+            .await?;
 
         let count_sql = format!("SELECT COUNT(*) AS c FROM \"{table_name}\"");
         let count_df = self.ctx.sql(&count_sql).await?;
@@ -4789,16 +4588,16 @@ impl PotatoDB {
             .flatten()
             .sum();
 
-        let where_clause = match &delete.selection {
-            Some(expr) => format!("WHERE NOT ({expr})"),
-            None => "WHERE FALSE".to_string(),
-        };
+        let where_clause = delete.selection.as_ref().map_or_else(
+            || "WHERE FALSE".to_string(),
+            |expr| format!("WHERE NOT ({expr})"),
+        );
         let select_sql = format!("SELECT * FROM \"{table_name}\" {where_clause}");
         let returning_batches = if let Some(returning) = &returning_clause {
-            let returning_where = match &delete.selection {
-                Some(expr) => format!("WHERE {expr}"),
-                None => String::new(),
-            };
+            let returning_where = delete
+                .selection
+                .as_ref()
+                .map_or_else(String::new, |expr| format!("WHERE {expr}"));
             let returning_sql =
                 format!("SELECT {returning} FROM \"{table_name}\" {returning_where}");
             Some(self.ctx.sql(&returning_sql).await?.collect().await?)
@@ -4818,7 +4617,9 @@ impl PotatoDB {
             .iter()
             .map(arrow::array::RecordBatch::num_rows)
             .sum();
-        let deleted = old_count as usize - new_count;
+        let deleted = usize::try_from(old_count.max(0))
+            .unwrap_or(usize::MAX)
+            .saturating_sub(new_count);
 
         self.rewrite_table(&table_name, schema, surviving, false)
             .await?;
@@ -4838,11 +4639,10 @@ impl PotatoDB {
             let _ = self.execute(&body).await;
         }
 
-        if let Some(batches) = returning_batches {
-            Ok(QueryResult::Records(batches))
-        } else {
-            Ok(QueryResult::Message(format!("{deleted} row(s) deleted.")))
-        }
+        Ok(returning_batches.map_or_else(
+            || QueryResult::Message(format!("{deleted} row(s) deleted.")),
+            QueryResult::Records,
+        ))
     }
 
     /// Handles `UPDATE table SET col=val WHERE condition`.
@@ -4900,24 +4700,28 @@ impl PotatoDB {
             .iter()
             .map(|c| {
                 let target_name = &c.name;
-                if let Some(assignment) = assignments.iter().find(|a| {
-                    let t = match &a.target {
-                        sqlparser::ast::AssignmentTarget::ColumnName(name) => name.to_string(),
-                        sqlparser::ast::AssignmentTarget::Tuple(names) => names
-                            .last()
-                            .map_or_default(std::string::ToString::to_string),
-                    };
-                    t.trim_matches('"') == target_name
-                }) {
-                    format!(
-                        "CASE WHEN ({where_expr}) THEN CAST(({val}) AS {ty}) ELSE \"{col}\" END AS \"{col}\"",
-                        val = assignment.value,
-                        ty = c.data_type,
-                        col = target_name
+                assignments
+                    .iter()
+                    .find(|a| {
+                        let t = match &a.target {
+                            sqlparser::ast::AssignmentTarget::ColumnName(name) => name.to_string(),
+                            sqlparser::ast::AssignmentTarget::Tuple(names) => names
+                                .last()
+                                .map_or_default(std::string::ToString::to_string),
+                        };
+                        t.trim_matches('"') == target_name
+                    })
+                    .map_or_else(
+                        || format!("\"{target_name}\""),
+                        |assignment| {
+                            format!(
+                                "CASE WHEN ({where_expr}) THEN CAST(({val}) AS {ty}) ELSE \"{col}\" END AS \"{col}\"",
+                                val = assignment.value,
+                                ty = c.data_type,
+                                col = target_name
+                            )
+                        },
                     )
-                } else {
-                    format!("\"{target_name}\"")
-                }
             })
             .collect();
 
@@ -4939,7 +4743,11 @@ impl PotatoDB {
         }
         self.validate_table_constraints(&table_name).await?;
         self.validate_check_constraints(&table_name).await?;
-        self.record_cdc_event(&table_name, "UPDATE", updated as usize);
+        self.record_cdc_event(
+            &table_name,
+            "UPDATE",
+            usize::try_from(updated.max(0)).unwrap_or(usize::MAX),
+        );
 
         if let Some(returning) = returning_clause {
             let returning_sql =
@@ -4981,24 +4789,7 @@ impl PotatoDB {
 
         let _ = self.flush_all().await?;
 
-        let (source_sql, source_alias, source_table_name) = match source {
-            TableFactor::Derived {
-                subquery, alias, ..
-            } => (
-                subquery.to_string(),
-                alias.as_ref().map(|a| a.name.value.clone()),
-                None,
-            ),
-            TableFactor::Table { name, alias, .. } => {
-                let sn = name.to_string().trim_matches('"').to_string();
-                (
-                    format!("SELECT * FROM {name}"),
-                    alias.as_ref().map(|a| a.name.value.clone()),
-                    Some(sn),
-                )
-            }
-            _ => return Err("Unsupported MERGE source type".into()),
-        };
+        let (source_sql, source_alias, source_table_name) = resolve_merge_source(source)?;
 
         let rewrite = |s: &str| -> String {
             let mut r = s.to_string();
@@ -5039,156 +4830,34 @@ impl PotatoDB {
 
                 match (&clause.clause_kind, &clause.action) {
                     (MergeClauseKind::Matched, MergeAction::Update { assignments }) => {
-                        let mut update_map: HashMap<String, String> = HashMap::new();
-                        for a in assignments {
-                            let col = a.target.to_string().trim_matches('"').to_string();
-                            let val = rewrite(&a.value.to_string());
-                            update_map.insert(col, val);
-                        }
-
-                        let projections: Vec<String> = table_meta
-                            .columns
-                            .iter()
-                            .map(|c| {
-                                if let Some(val) = update_map.get(&c.name) {
-                                    format!(
-                                        "CASE WHEN \"__merge_src_match\" IS NOT NULL \
-                                         THEN CAST({val} AS {}) \
-                                         ELSE \"{target_name}\".\"{col}\" \
-                                         END AS \"{col}\"",
-                                        c.data_type,
-                                        col = c.name
-                                    )
-                                } else {
-                                    format!("\"{target_name}\".\"{}\"", c.name)
-                                }
-                            })
-                            .collect();
-
-                        let count_sql = format!(
-                            "SELECT COUNT(*) AS c \
-                             FROM \"{target_name}\" \
-                             INNER JOIN \"__merge_src\" ON ({on_str}){predicate_str}"
-                        );
-                        let count_batches = self.ctx.sql(&count_sql).await?.collect().await?;
-                        total_updated = count_batches
-                            .iter()
-                            .find_map(|b| {
-                                b.column(0)
-                                    .as_any()
-                                    .downcast_ref::<Int64Array>()
-                                    .map(|a| a.value(0))
-                            })
-                            .unwrap_or(0);
-
-                        if total_updated > 0 {
-                            let rewrite_sql = format!(
-                                "SELECT {proj} \
-                                 FROM \"{target_name}\" \
-                                 LEFT JOIN (\
-                                     SELECT *, TRUE AS \"__merge_src_match\" \
-                                     FROM \"__merge_src\"\
-                                 ) AS \"__merge_src\" ON ({on_str}){predicate_str}",
-                                proj = projections.join(", ")
-                            );
-                            let df = self.ctx.sql(&rewrite_sql).await?;
-                            let logical_schema = Arc::new(df.schema().as_arrow().clone());
-                            let batches = df.collect().await?;
-                            let schema = if batches.is_empty() {
-                                logical_schema
-                            } else {
-                                batches[0].schema()
-                            };
-                            self.rewrite_table(&target_name, schema, batches, false)
-                                .await?;
-                        }
+                        total_updated = self
+                            .merge_update_matched(
+                                &target_name,
+                                &table_meta,
+                                assignments,
+                                &on_str,
+                                &predicate_str,
+                                &rewrite,
+                            )
+                            .await?;
                     }
                     (MergeClauseKind::Matched, MergeAction::Delete) => {
-                        let keep_sql = format!(
-                            "SELECT \"{target_name}\".* \
-                             FROM \"{target_name}\" \
-                             WHERE NOT EXISTS (\
-                                 SELECT 1 FROM \"__merge_src\" \
-                                 WHERE ({on_str}){predicate_str}\
-                             )"
-                        );
-                        let df = self.ctx.sql(&keep_sql).await?;
-                        let logical_schema = Arc::new(df.schema().as_arrow().clone());
-                        let batches = df.collect().await?;
-                        let schema = if batches.is_empty() {
-                            logical_schema
-                        } else {
-                            batches[0].schema()
-                        };
-                        self.rewrite_table(&target_name, schema, batches, false)
+                        self.merge_delete_matched(&target_name, &on_str, &predicate_str)
                             .await?;
                     }
                     (
                         MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget,
                         MergeAction::Insert(insert_expr),
                     ) => {
-                        let (cols, select_list) = match &insert_expr.kind {
-                            MergeInsertKind::Row => {
-                                let cols = if insert_expr.columns.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(
-                                        " ({})",
-                                        insert_expr
-                                            .columns
-                                            .iter()
-                                            .map(std::string::ToString::to_string)
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    )
-                                };
-                                (cols, "*".to_string())
-                            }
-                            MergeInsertKind::Values(values) => {
-                                let cols = if insert_expr.columns.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(
-                                        " ({})",
-                                        insert_expr
-                                            .columns
-                                            .iter()
-                                            .map(std::string::ToString::to_string)
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    )
-                                };
-                                let select_list = values.rows.first().map_or_else(
-                                    || "*".to_string(),
-                                    |row| {
-                                        row.iter()
-                                            .map(|v| rewrite(&v.to_string()))
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    },
-                                );
-                                (cols, select_list)
-                            }
-                        };
-                        let insert_sql = format!(
-                            "INSERT INTO \"{target_name}\"{cols} \
-                             SELECT {select_list} FROM \"__merge_src\" \
-                             WHERE NOT EXISTS (\
-                                 SELECT 1 FROM \"{target_name}\" \
-                                 WHERE ({on_str})\
-                             ){predicate_str}"
-                        );
-                        let insert_batches = self.ctx.sql(&insert_sql).await?.collect().await?;
-                        total_inserted = insert_batches
-                            .iter()
-                            .find_map(|b| {
-                                b.column(0)
-                                    .as_any()
-                                    .downcast_ref::<arrow::array::UInt64Array>()
-                                    .map(|a| a.value(0).cast_signed())
-                            })
-                            .unwrap_or(0);
-                        self.refresh_table_file_stats_light(&target_name).await?;
+                        total_inserted = self
+                            .merge_insert_not_matched(
+                                &target_name,
+                                insert_expr,
+                                &on_str,
+                                &predicate_str,
+                                &rewrite,
+                            )
+                            .await?;
                     }
                     _ => {}
                 }
@@ -5203,12 +4872,162 @@ impl PotatoDB {
         self.record_cdc_event(
             &target_name,
             "MERGE",
-            (total_updated + total_inserted) as usize,
+            usize::try_from((total_updated + total_inserted).max(0)).unwrap_or(usize::MAX),
         );
 
         Ok(QueryResult::Message(format!(
             "{total_updated} row(s) updated, {total_inserted} row(s) inserted."
         )))
+    }
+
+    async fn merge_update_matched(
+        &mut self,
+        target_name: &str,
+        table_meta: &TableMeta,
+        assignments: &[sqlparser::ast::Assignment],
+        on_str: &str,
+        predicate_str: &str,
+        rewrite: &(dyn Fn(&str) -> String + Sync),
+    ) -> Result<i64, BoxError> {
+        let mut update_map: HashMap<String, String> = HashMap::new();
+        for a in assignments {
+            let col = a.target.to_string().trim_matches('"').to_string();
+            let val = rewrite(&a.value.to_string());
+            update_map.insert(col, val);
+        }
+
+        let projections: Vec<String> = table_meta
+            .columns
+            .iter()
+            .map(|c| {
+                update_map.get(&c.name).map_or_else(
+                    || format!("\"{target_name}\".\"{}\"", c.name),
+                    |val| {
+                        format!(
+                            "CASE WHEN \"__merge_src_match\" IS NOT NULL \
+                             THEN CAST({val} AS {}) \
+                             ELSE \"{target_name}\".\"{col}\" \
+                             END AS \"{col}\"",
+                            c.data_type,
+                            col = c.name
+                        )
+                    },
+                )
+            })
+            .collect();
+
+        let count_sql = format!(
+            "SELECT COUNT(*) AS c \
+             FROM \"{target_name}\" \
+             INNER JOIN \"__merge_src\" ON ({on_str}){predicate_str}"
+        );
+        let count_batches = self.ctx.sql(&count_sql).await?.collect().await?;
+        let updated = count_batches
+            .iter()
+            .find_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .map(|a| a.value(0))
+            })
+            .unwrap_or(0);
+
+        if updated > 0 {
+            let rewrite_sql = format!(
+                "SELECT {proj} \
+                 FROM \"{target_name}\" \
+                 LEFT JOIN (\
+                     SELECT *, TRUE AS \"__merge_src_match\" \
+                     FROM \"__merge_src\"\
+                 ) AS \"__merge_src\" ON ({on_str}){predicate_str}",
+                proj = projections.join(", ")
+            );
+            let df = self.ctx.sql(&rewrite_sql).await?;
+            let logical_schema = Arc::new(df.schema().as_arrow().clone());
+            let batches = df.collect().await?;
+            let schema = batches.first().map_or(logical_schema, RecordBatch::schema);
+            self.rewrite_table(target_name, schema, batches, false)
+                .await?;
+        }
+        Ok(updated)
+    }
+
+    async fn merge_delete_matched(
+        &mut self,
+        target_name: &str,
+        on_str: &str,
+        predicate_str: &str,
+    ) -> Result<(), BoxError> {
+        let keep_sql = format!(
+            "SELECT \"{target_name}\".* \
+             FROM \"{target_name}\" \
+             WHERE NOT EXISTS (\
+                 SELECT 1 FROM \"__merge_src\" \
+                 WHERE ({on_str}){predicate_str}\
+             )"
+        );
+        let df = self.ctx.sql(&keep_sql).await?;
+        let logical_schema = Arc::new(df.schema().as_arrow().clone());
+        let batches = df.collect().await?;
+        let schema = batches.first().map_or(logical_schema, RecordBatch::schema);
+        self.rewrite_table(target_name, schema, batches, false)
+            .await?;
+        Ok(())
+    }
+
+    async fn merge_insert_not_matched(
+        &mut self,
+        target_name: &str,
+        insert_expr: &sqlparser::ast::MergeInsertExpr,
+        on_str: &str,
+        predicate_str: &str,
+        rewrite: &(dyn Fn(&str) -> String + Sync),
+    ) -> Result<i64, BoxError> {
+        let cols = if insert_expr.columns.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({})",
+                insert_expr
+                    .columns
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let select_list = match &insert_expr.kind {
+            MergeInsertKind::Row => "*".to_string(),
+            MergeInsertKind::Values(values) => values.rows.first().map_or_else(
+                || "*".to_string(),
+                |row| {
+                    row.iter()
+                        .map(|v| rewrite(&v.to_string()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            ),
+        };
+        let insert_sql = format!(
+            "INSERT INTO \"{target_name}\"{cols} \
+             SELECT {select_list} FROM \"__merge_src\" \
+             WHERE NOT EXISTS (\
+                 SELECT 1 FROM \"{target_name}\" \
+                 WHERE ({on_str})\
+             ){predicate_str}"
+        );
+        let insert_batches = self.ctx.sql(&insert_sql).await?.collect().await?;
+        let inserted = insert_batches
+            .iter()
+            .find_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::UInt64Array>()
+                    .map(|a| a.value(0).cast_signed())
+            })
+            .unwrap_or(0);
+        self.refresh_table_file_stats_light(target_name).await?;
+        Ok(inserted)
     }
 
     // ── ALTER TABLE ────────────────────────────────────────────
@@ -5241,97 +5060,30 @@ impl PotatoDB {
                 .tables
                 .get_mut(table_name)
                 .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
-            meta.retention_seconds = retention;
-            self.catalog.save().await.map_err(Error::catalog)?;
-            return Ok(QueryResult::Message(match retention {
-                Some(secs) => {
+            let msg = match retention {
+                RetentionSetting::Set(secs) => {
+                    meta.retention_seconds = Some(secs);
                     format!("Retention policy set on '{table_name}' to {secs} second(s).")
                 }
-                None => format!("Retention policy cleared on '{table_name}'."),
-            }));
+                RetentionSetting::Clear => {
+                    meta.retention_seconds = None;
+                    format!("Retention policy cleared on '{table_name}'.")
+                }
+            };
+            self.catalog.save().await.map_err(Error::catalog)?;
+            return Ok(QueryResult::Message(msg));
         }
 
         self.wal_append_pending(sql)?;
 
         let mut messages = Vec::new();
-
         for op in operations {
-            match op {
-                AlterTableOperation::AddColumn {
-                    column_def,
-                    if_not_exists,
-                    ..
-                } => {
-                    let col = sql_column_to_catalog(column_def);
-                    let meta = self
-                        .catalog
-                        .tables
-                        .get_mut(table_name)
-                        .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
-                    if meta.columns.iter().any(|c| c.name == col.name) {
-                        if *if_not_exists {
-                            messages
-                                .push(format!("Column '{}' already exists, skipping.", col.name));
-                            continue;
-                        }
-                        return Err(format!(
-                            "Column '{}' already exists in '{table_name}'",
-                            col.name
-                        )
-                        .into());
-                    }
-                    messages.push(format!("Column '{}' added.", col.name));
-                    meta.columns.push(col);
-                }
-                AlterTableOperation::DropColumn {
-                    column_names,
-                    if_exists: col_if_exists,
-                    ..
-                } => {
-                    let col_name = column_names.first().map_or_default(|c| c.value.clone());
-                    let meta = self
-                        .catalog
-                        .tables
-                        .get_mut(table_name)
-                        .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
-                    if !meta.columns.iter().any(|c| c.name == col_name) {
-                        if *col_if_exists {
-                            messages.push(format!("Column '{col_name}' does not exist, skipping."));
-                            continue;
-                        }
-                        return Err(format!(
-                            "Column '{col_name}' does not exist in '{table_name}'"
-                        )
-                        .into());
-                    }
-                    meta.columns.retain(|c| c.name != col_name);
-                    messages.push(format!("Column '{col_name}' dropped."));
-                }
-                AlterTableOperation::RenameColumn {
-                    old_column_name,
-                    new_column_name,
-                } => {
-                    let old_name = old_column_name.value.clone();
-                    let new_name = new_column_name.value.clone();
-                    let meta = self
-                        .catalog
-                        .tables
-                        .get_mut(table_name)
-                        .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
-                    if let Some(col) = meta.columns.iter_mut().find(|c| c.name == old_name) {
-                        col.name.clone_from(&new_name);
-                        messages.push(format!("Column '{old_name}' renamed to '{new_name}'."));
-                    } else {
-                        return Err(format!(
-                            "Column '{old_name}' does not exist in '{table_name}'"
-                        )
-                        .into());
-                    }
-                }
-                other => {
-                    return Err(format!("Unsupported ALTER TABLE operation: {other}").into());
-                }
-            }
+            let meta = self
+                .catalog
+                .tables
+                .get_mut(table_name)
+                .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
+            messages.push(apply_alter_table_operation(table_name, meta, op)?);
         }
 
         self.catalog.save().await.map_err(Error::catalog)?;
@@ -5582,123 +5334,15 @@ impl PotatoDB {
             self.replaying_wal || returning_clause.is_some() || has_foreign_key;
 
         if requires_immediate {
-            self.wal_append_pending(sql)?;
-            let inserted_rows: usize = batches
-                .iter()
-                .map(arrow::array::RecordBatch::num_rows)
-                .sum();
-
-            let merges_before = self
-                .validate_constraints_batch(
+            return self
+                .handle_insert_immediate(
+                    sql,
                     &table_name,
                     &target_columns,
                     &batches,
-                    ConstraintValidationPhase::BeforeInsert,
+                    returning_clause.as_deref(),
                 )
-                .await?;
-
-            if inserted_rows > 0 {
-                let schema = batches[0].schema();
-                let tmp_name = self.next_temp_table_name("ins");
-                let mem = MemTable::try_new(schema.clone(), vec![batches.clone()])?;
-                self.ctx.register_table(&tmp_name, Arc::new(mem))?;
-                let cols_sql = target_columns
-                    .iter()
-                    .map(|c| format!("\"{c}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let insert_sql = format!(
-                    "INSERT INTO \"{table_name}\" ({cols_sql}) SELECT * FROM \"{tmp_name}\""
-                );
-                self.ctx.sql(&insert_sql).await?.collect().await?;
-                let _ = self.ctx.deregister_table(&tmp_name);
-
-                // Update FTS inverted indexes for the new rows (only when this table has FTS).
-                let table_has_fts = self
-                    .fulltext_indexes
-                    .values()
-                    .any(|def| def.table_name == table_name);
-                if table_has_fts {
-                    let row_offset: usize = match self
-                        .collect_with_plan_cache(&format!("SELECT COUNT(*) FROM \"{table_name}\""))
-                        .await
-                    {
-                        Ok(count_batches) => count_batches
-                            .first()
-                            .and_then(|batch| {
-                                batch
-                                    .column(0)
-                                    .as_any()
-                                    .downcast_ref::<Int64Array>()
-                                    .map(|a| a.value(0) as usize)
-                            })
-                            .map_or(0, |total| total.saturating_sub(inserted_rows)),
-                        Err(_) => 0,
-                    };
-                    for (idx_name, def) in &self.fulltext_indexes.clone() {
-                        if def.table_name != table_name {
-                            continue;
-                        }
-                        if let Some(idx) = self.fts_inverted_index.get_mut(idx_name) {
-                            let mut row_idx = row_offset;
-                            for batch in &batches {
-                                for row in 0..batch.num_rows() {
-                                    let mut text_parts = Vec::new();
-                                    for col_name in &def.columns {
-                                        let s = target_columns
-                                            .iter()
-                                            .position(|c| c == col_name)
-                                            .map_or_default(|i| {
-                                                array_value_to_string(batch.column(i).as_ref(), row)
-                                            });
-                                        text_parts.push(s);
-                                    }
-                                    let text = text_parts.join(" ");
-                                    idx.add_document(&table_name, row_idx, &text);
-                                    row_idx += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            self.validate_constraints_batch(
-                &table_name,
-                &target_columns,
-                &batches,
-                ConstraintValidationPhase::AfterInsert,
-            )
-            .await?;
-
-            if inserted_rows > 0 {
-                for (cache_key, keys) in merges_before {
-                    self.merge_uniqueness_keys(&cache_key, &keys);
-                }
-            }
-
-            self.maybe_auto_analyze(&table_name, inserted_rows);
-            self.refresh_table_file_stats_light(&table_name).await?;
-            self.record_cdc_event(&table_name, "INSERT", inserted_rows);
-
-            let after_triggers: Vec<String> = self
-                .catalog
-                .triggers
-                .values()
-                .filter(|t| t.table == table_name && t.event == "INSERT" && t.timing == "AFTER")
-                .map(|t| t.body.clone())
-                .collect();
-            for body in after_triggers {
-                let _ = self.execute(&body).await;
-            }
-
-            let out = if let Some(ret) = &returning_clause {
-                let ret_sql = format!("SELECT {ret} FROM \"{table_name}\"");
-                self.ctx.sql(&ret_sql).await?.collect().await?
-            } else {
-                Vec::new()
-            };
-            return Ok(QueryResult::Records(out));
+                .await;
         }
 
         if self.arrow_wal.is_none() {
@@ -5718,7 +5362,16 @@ impl PotatoDB {
             .buffer_insert_batches(&table_name, columns, batches)
             .await?;
         self.record_cdc_event(&table_name, "INSERT", rows);
+        self.run_after_insert_triggers(&table_name).await;
 
+        Ok(QueryResult::Message(if flushed {
+            format!("{rows} row(s) inserted into '{table_name}' (buffer flushed).")
+        } else {
+            format!("{rows} row(s) buffered for '{table_name}'.")
+        }))
+    }
+
+    async fn run_after_insert_triggers(&mut self, table_name: &str) {
         let after_triggers: Vec<String> = self
             .catalog
             .triggers
@@ -5729,12 +5382,133 @@ impl PotatoDB {
         for body in after_triggers {
             let _ = self.execute(&body).await;
         }
+    }
 
-        Ok(QueryResult::Message(if flushed {
-            format!("{rows} row(s) inserted into '{table_name}' (buffer flushed).")
+    async fn update_fts_indexes_for_insert(
+        &mut self,
+        table_name: &str,
+        target_columns: &[String],
+        batches: &[RecordBatch],
+        inserted_rows: usize,
+    ) {
+        let table_has_fts = self
+            .fulltext_indexes
+            .values()
+            .any(|def| def.table_name == table_name);
+        if !table_has_fts {
+            return;
+        }
+        let row_offset: usize = self
+            .collect_with_plan_cache(&format!("SELECT COUNT(*) FROM \"{table_name}\""))
+            .await
+            .ok()
+            .and_then(|count_batches| {
+                count_batches.first().and_then(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .map(|a| usize::try_from(a.value(0).max(0)).unwrap_or(usize::MAX))
+                })
+            })
+            .map_or(0, |total| total.saturating_sub(inserted_rows));
+        for (idx_name, def) in &self.fulltext_indexes.clone() {
+            if def.table_name != table_name {
+                continue;
+            }
+            if let Some(idx) = self.fts_inverted_index.get_mut(idx_name) {
+                let mut row_idx = row_offset;
+                for batch in batches {
+                    for row in 0..batch.num_rows() {
+                        let text = def
+                            .columns
+                            .iter()
+                            .map(|col_name| {
+                                target_columns
+                                    .iter()
+                                    .position(|c| c == col_name)
+                                    .map_or_default(|i| {
+                                        array_value_to_string(batch.column(i).as_ref(), row)
+                                    })
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        idx.add_document(table_name, row_idx, &text);
+                        row_idx += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_insert_immediate(
+        &mut self,
+        sql: &str,
+        table_name: &str,
+        target_columns: &[String],
+        batches: &[RecordBatch],
+        returning_clause: Option<&str>,
+    ) -> Result<QueryResult, BoxError> {
+        self.wal_append_pending(sql)?;
+        let inserted_rows: usize = batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum();
+
+        let merges_before = self
+            .validate_constraints_batch(
+                table_name,
+                target_columns,
+                batches,
+                ConstraintValidationPhase::BeforeInsert,
+            )
+            .await?;
+
+        if inserted_rows > 0 {
+            let schema = batches[0].schema();
+            let tmp_name = self.next_temp_table_name("ins");
+            let mem = MemTable::try_new(schema, vec![batches.to_vec()])?;
+            self.ctx.register_table(&tmp_name, Arc::new(mem))?;
+            let cols_sql = target_columns
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let insert_sql =
+                format!("INSERT INTO \"{table_name}\" ({cols_sql}) SELECT * FROM \"{tmp_name}\"");
+            self.ctx.sql(&insert_sql).await?.collect().await?;
+            let _ = self.ctx.deregister_table(&tmp_name);
+
+            self.update_fts_indexes_for_insert(table_name, target_columns, batches, inserted_rows)
+                .await;
+        }
+
+        self.validate_constraints_batch(
+            table_name,
+            target_columns,
+            batches,
+            ConstraintValidationPhase::AfterInsert,
+        )
+        .await?;
+
+        if inserted_rows > 0 {
+            for (cache_key, keys) in merges_before {
+                self.merge_uniqueness_keys(&cache_key, &keys);
+            }
+        }
+
+        self.maybe_auto_analyze(table_name, inserted_rows);
+        self.refresh_table_file_stats_light(table_name).await?;
+        self.record_cdc_event(table_name, "INSERT", inserted_rows);
+        self.run_after_insert_triggers(table_name).await;
+
+        let out = if let Some(ret) = returning_clause {
+            let ret_sql = format!("SELECT {ret} FROM \"{table_name}\"");
+            self.ctx.sql(&ret_sql).await?.collect().await?
         } else {
-            format!("{rows} row(s) buffered for '{table_name}'.")
-        }))
+            Vec::new()
+        };
+        Ok(QueryResult::Records(out))
     }
 
     async fn handle_upsert(
@@ -5770,91 +5544,16 @@ impl PotatoDB {
 
         self.wal_append_pending(&insert.to_string())?;
 
-        #[derive(Clone)]
-        #[allow(clippy::items_after_statements)]
-        struct UpsertRow {
-            values: HashMap<String, String>,
-            row_values_sql: Vec<String>,
-            conflict_values: Vec<String>,
-            conflict_key: String,
-        }
-
-        let mut source_rows = Vec::<UpsertRow>::new();
-        for batch in &source_batches {
-            for row in 0..batch.num_rows() {
-                let mut value_map = HashMap::new();
-                let mut row_values_sql = Vec::new();
-                for (idx, col_name) in target_columns.iter().enumerate() {
-                    let literal = array_value_to_sql_literal(batch.column(idx).as_ref(), row);
-                    value_map.insert(col_name.clone(), literal.clone());
-                    row_values_sql.push(literal);
-                }
-                let conflict_values: Vec<String> = conflict_columns
-                    .iter()
-                    .map(|c| {
-                        value_map
-                            .get(c)
-                            .cloned()
-                            .unwrap_or_else(|| "NULL".to_string())
-                    })
-                    .collect();
-                let conflict_key = conflict_values.join("\x1f");
-                source_rows.push(UpsertRow {
-                    values: value_map,
-                    row_values_sql,
-                    conflict_values,
-                    conflict_key,
-                });
-            }
-        }
-
+        let source_rows = collect_upsert_rows(&source_batches, &target_columns, &conflict_columns);
         if source_rows.is_empty() {
             return Ok(QueryResult::Message(
                 "UPSERT complete: 0 inserted, 0 updated, 0 skipped.".into(),
             ));
         }
 
-        let mut conflict_predicates = Vec::new();
-        let mut seen_conflict_keys = HashSet::new();
-        for row in &source_rows {
-            if !seen_conflict_keys.insert(row.conflict_key.clone()) {
-                continue;
-            }
-            let pred = conflict_columns
-                .iter()
-                .zip(row.conflict_values.iter())
-                .map(|(c, v)| format!("\"{c}\" = {v}"))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            conflict_predicates.push(format!("({pred})"));
-        }
-
-        let mut existing_conflict_keys = HashSet::new();
-        if !conflict_predicates.is_empty() {
-            let conflict_sql = format!(
-                "SELECT * FROM \"{table_name}\" WHERE {}",
-                conflict_predicates.join(" OR ")
-            );
-            let conflict_df = self.ctx.sql(&conflict_sql).await?;
-            let conflict_batches = conflict_df.collect().await?;
-            for batch in &conflict_batches {
-                for row in 0..batch.num_rows() {
-                    let key = conflict_columns
-                        .iter()
-                        .map(|c| {
-                            let idx = batch.schema().index_of(c).unwrap_or(usize::MAX);
-                            if idx == usize::MAX {
-                                "NULL".to_string()
-                            } else {
-                                array_value_to_sql_literal(batch.column(idx).as_ref(), row)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\x1f");
-                    existing_conflict_keys.insert(key);
-                }
-            }
-        }
+        let existing_conflict_keys = self
+            .fetch_existing_conflict_keys(&table_name, &conflict_columns, &source_rows)
+            .await?;
 
         let mut insert_rows = Vec::<UpsertRow>::new();
         let mut update_rows = Vec::<UpsertRow>::new();
@@ -5894,82 +5593,14 @@ impl PotatoDB {
             }
             OnConflictAction::DoUpdate(do_update) => {
                 if !update_rows.is_empty() {
-                    let assignment_exprs: HashMap<String, String> = do_update
-                        .assignments
-                        .iter()
-                        .map(|a| {
-                            let target = match &a.target {
-                                sqlparser::ast::AssignmentTarget::ColumnName(name) => {
-                                    name.to_string()
-                                }
-                                sqlparser::ast::AssignmentTarget::Tuple(names) => names
-                                    .last()
-                                    .map_or_default(std::string::ToString::to_string),
-                            }
-                            .trim_matches('"')
-                            .to_string();
-                            (target, a.value.to_string())
-                        })
-                        .collect();
-
-                    let projections: Vec<String> = table_meta
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            if let Some(expr_template) = assignment_exprs.get(&c.name) {
-                                let mut when_clauses = Vec::new();
-                                for row in &update_rows {
-                                    let conflict_predicate = conflict_columns
-                                        .iter()
-                                        .zip(row.conflict_values.iter())
-                                        .map(|(col, v)| format!("\"{col}\" = {v}"))
-                                        .collect::<Vec<_>>()
-                                        .join(" AND ");
-
-                                    let mut apply_predicate = conflict_predicate;
-                                    if let Some(sel) = &do_update.selection {
-                                        let mut sel_expr = sel.to_string();
-                                        for (k, v) in &row.values {
-                                            sel_expr =
-                                                sel_expr.replace(&format!("EXCLUDED.{k}"), v);
-                                            sel_expr =
-                                                sel_expr.replace(&format!("excluded.{k}"), v);
-                                        }
-                                        apply_predicate =
-                                            format!("({apply_predicate}) AND ({sel_expr})");
-                                    }
-
-                                    let mut expr = expr_template.clone();
-                                    for (k, v) in &row.values {
-                                        expr = expr.replace(&format!("EXCLUDED.{k}"), v);
-                                        expr = expr.replace(&format!("excluded.{k}"), v);
-                                    }
-                                    when_clauses
-                                        .push(format!("WHEN ({apply_predicate}) THEN ({expr})"));
-                                }
-
-                                if when_clauses.is_empty() {
-                                    format!("\"{}\"", c.name)
-                                } else {
-                                    format!(
-                                        "CASE {} ELSE \"{col}\" END AS \"{col}\"",
-                                        when_clauses.join(" "),
-                                        col = c.name
-                                    )
-                                }
-                            } else {
-                                format!("\"{}\"", c.name)
-                            }
-                        })
-                        .collect();
-
-                    let rewrite_sql =
-                        format!("SELECT {} FROM \"{table_name}\"", projections.join(", "));
-                    let df = self.ctx.sql(&rewrite_sql).await?;
-                    let schema = Arc::new(df.schema().as_arrow().clone());
-                    let modified = df.collect().await?;
-                    self.rewrite_table(&table_name, schema, modified, false)
-                        .await?;
+                    self.apply_upsert_updates(
+                        &table_name,
+                        &table_meta,
+                        &conflict_columns,
+                        &update_rows,
+                        do_update,
+                    )
+                    .await?;
                     updated = update_rows.len();
                 }
             }
@@ -5985,6 +5616,58 @@ impl PotatoDB {
         Ok(QueryResult::Message(format!(
             "UPSERT complete: {inserted} inserted, {updated} updated, {skipped} skipped."
         )))
+    }
+
+    async fn apply_upsert_updates(
+        &mut self,
+        table_name: &str,
+        table_meta: &TableMeta,
+        conflict_columns: &[String],
+        update_rows: &[UpsertRow],
+        do_update: &sqlparser::ast::DoUpdate,
+    ) -> Result<(), BoxError> {
+        let assignment_exprs: HashMap<String, String> = do_update
+            .assignments
+            .iter()
+            .map(|a| {
+                let target = match &a.target {
+                    sqlparser::ast::AssignmentTarget::ColumnName(name) => name.to_string(),
+                    sqlparser::ast::AssignmentTarget::Tuple(names) => names
+                        .last()
+                        .map_or_default(std::string::ToString::to_string),
+                }
+                .trim_matches('"')
+                .to_string();
+                (target, a.value.to_string())
+            })
+            .collect();
+
+        let projections: Vec<String> = table_meta
+            .columns
+            .iter()
+            .map(|c| {
+                assignment_exprs.get(&c.name).map_or_else(
+                    || format!("\"{}\"", c.name),
+                    |expr_template| {
+                        build_upsert_case_expr(
+                            &c.name,
+                            expr_template,
+                            conflict_columns,
+                            update_rows,
+                            do_update.selection.as_ref(),
+                        )
+                    },
+                )
+            })
+            .collect();
+
+        let rewrite_sql = format!("SELECT {} FROM \"{table_name}\"", projections.join(", "));
+        let df = self.ctx.sql(&rewrite_sql).await?;
+        let schema = Arc::new(df.schema().as_arrow().clone());
+        let modified = df.collect().await?;
+        self.rewrite_table(table_name, schema, modified, false)
+            .await?;
+        Ok(())
     }
 
     // ── Maintenance ────────────────────────────────────────────
@@ -6004,7 +5687,7 @@ impl PotatoDB {
         let pruned = self.apply_retention_policy(table_name).await?;
 
         let indexes = self.catalog.indexes_for_table(table_name);
-        let order_clause = if let Some(idx) = indexes.first() {
+        let order_clause = indexes.first().map_or_else(String::new, |idx| {
             let parts: Vec<String> = idx
                 .columns
                 .iter()
@@ -6017,9 +5700,7 @@ impl PotatoDB {
                 })
                 .collect();
             format!(" ORDER BY {}", parts.join(", "))
-        } else {
-            String::new()
-        };
+        });
 
         let select_sql = format!("SELECT * FROM \"{table_name}\"{order_clause}");
         let df = self.ctx.sql(&select_sql).await?;
@@ -6060,10 +5741,9 @@ impl PotatoDB {
         let row_count: u64 = count_batches
             .iter()
             .filter_map(|b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .map(|a| (0..a.len()).map(move |i| a.value(i) as u64))
+                b.column(0).as_any().downcast_ref::<Int64Array>().map(|a| {
+                    (0..a.len()).map(move |i| u64::try_from(a.value(i).max(0)).unwrap_or(0))
+                })
             })
             .flatten()
             .sum();
@@ -6088,7 +5768,7 @@ impl PotatoDB {
                     .column(0)
                     .as_any()
                     .downcast_ref::<Int64Array>()
-                    .map_or(0, |a| a.value(0) as u64);
+                    .map_or(0, |a| u64::try_from(a.value(0).max(0)).unwrap_or(0));
                 let distinct_count = batch
                     .column(1)
                     .as_any()
@@ -6153,10 +5833,12 @@ impl PotatoDB {
         name: &str,
         sql_template: &str,
     ) -> Result<QueryResult, BoxError> {
-        let logical_plan = match self.ctx.sql(sql_template).await {
-            Ok(df) => Some(df.logical_plan().clone()),
-            Err(_) => None,
-        };
+        let logical_plan = self
+            .ctx
+            .sql(sql_template)
+            .await
+            .ok()
+            .map(|df| df.logical_plan().clone());
         if let (true, Some(plan)) = (is_read_only_sql(sql_template), &logical_plan) {
             self.plan_cache
                 .insert(sql_template.to_string(), plan.clone());
@@ -6179,6 +5861,95 @@ impl PotatoDB {
     ///
     /// Detects format from file extension (`.csv`, `.parquet`, `.json`)
     /// and ingests data via `DataFusion`'s file readers.
+    async fn read_copy_source_batches(
+        &self,
+        file_path: &str,
+    ) -> Result<(&'static str, Vec<RecordBatch>), BoxError> {
+        let ext = std::path::Path::new(file_path).extension();
+        let format = if ext.is_some_and(|e| e.eq_ignore_ascii_case("parquet")) {
+            "parquet"
+        } else if ext
+            .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("ndjson"))
+        {
+            "json"
+        } else {
+            "csv"
+        };
+
+        let df = match format {
+            "parquet" => {
+                self.ctx
+                    .read_parquet(file_path, ParquetReadOptions::default())
+                    .await?
+            }
+            "json" => {
+                self.ctx
+                    .read_json(file_path, NdJsonReadOptions::default())
+                    .await?
+            }
+            _ => {
+                self.ctx
+                    .read_csv(file_path, CsvReadOptions::default())
+                    .await?
+            }
+        };
+        Ok((format, df.collect().await?))
+    }
+
+    async fn insert_projected_copy_batches(
+        &self,
+        table_name: &str,
+        batches: &[RecordBatch],
+    ) -> Result<(usize, usize), BoxError> {
+        let schema = batches[0].schema();
+        let mem = MemTable::try_new(schema, vec![batches.to_vec()])?;
+        self.ctx
+            .register_table("__potato_copy_tmp", Arc::new(mem))?;
+        let target_meta = self
+            .catalog
+            .tables
+            .get(table_name)
+            .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
+        let source_fields: HashSet<String> = batches[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let target_cols: Vec<String> = target_meta.columns.iter().map(|c| c.name.clone()).collect();
+        let mut missing_target_cols = 0usize;
+        let projection = target_cols
+            .iter()
+            .map(|col_name| {
+                if source_fields.contains(col_name) {
+                    format!("\"{col_name}\"")
+                } else {
+                    missing_target_cols = missing_target_cols.saturating_add(1);
+                    format!("NULL AS \"{col_name}\"")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source_only_cols = source_fields
+            .iter()
+            .filter(|name| !target_cols.iter().any(|c| c == *name))
+            .count();
+        let target_col_list = target_cols
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.ctx
+            .sql(&format!(
+                "INSERT INTO \"{table_name}\" ({target_col_list}) SELECT {projection} FROM __potato_copy_tmp"
+            ))
+            .await?
+            .collect()
+            .await?;
+        self.ctx.deregister_table("__potato_copy_tmp")?;
+        Ok((missing_target_cols, source_only_cols))
+    }
+
     async fn handle_copy_from(&mut self, sql: &str) -> Result<QueryResult, BoxError> {
         let tokens: Vec<&str> = sql.split_whitespace().collect();
         let table_name = tokens
@@ -6204,99 +5975,17 @@ impl PotatoDB {
             .trim_matches('\'')
             .trim_matches('"');
 
-        let format = if std::path::Path::new(file_path)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
-        {
-            "parquet"
-        } else if std::path::Path::new(file_path)
-            .extension()
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("ndjson")
-            })
-        {
-            "json"
-        } else {
-            "csv"
-        };
-
-        let df = match format {
-            "parquet" => {
-                self.ctx
-                    .read_parquet(file_path, ParquetReadOptions::default())
-                    .await?
-            }
-            "json" => {
-                self.ctx
-                    .read_json(file_path, NdJsonReadOptions::default())
-                    .await?
-            }
-            _ => {
-                self.ctx
-                    .read_csv(file_path, CsvReadOptions::default())
-                    .await?
-            }
-        };
-
-        let batches = df.collect().await?;
+        let (format, batches) = self.read_copy_source_batches(file_path).await?;
         let total_rows: usize = batches
             .iter()
             .map(arrow::array::RecordBatch::num_rows)
             .sum();
-        let mut missing_target_cols = 0usize;
-        let mut source_only_cols = 0usize;
-
-        if total_rows > 0 {
-            let schema = batches[0].schema();
-            let mem = MemTable::try_new(schema, vec![batches.clone()])?;
-            self.ctx
-                .register_table("__potato_copy_tmp", Arc::new(mem))?;
-            let target_meta = self
-                .catalog
-                .tables
-                .get(table_name)
-                .ok_or_else(|| format!("Table '{table_name}' does not exist"))?;
-            let source_fields: HashSet<String> = batches[0]
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.name().clone())
-                .collect();
-            let target_cols = target_meta
-                .columns
-                .iter()
-                .map(|c| c.name.clone())
-                .collect::<Vec<_>>();
-            let projection = target_cols
-                .iter()
-                .map(|col_name| {
-                    if source_fields.contains(col_name) {
-                        format!("\"{col_name}\"")
-                    } else {
-                        missing_target_cols = missing_target_cols.saturating_add(1);
-                        format!("NULL AS \"{col_name}\"")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            source_only_cols = source_fields
-                .iter()
-                .filter(|name| !target_cols.iter().any(|c| c == *name))
-                .count();
-            let target_col_list = target_cols
-                .iter()
-                .map(|c| format!("\"{c}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.ctx
-                .sql(&format!(
-                    "INSERT INTO \"{table_name}\" ({target_col_list}) SELECT {projection} FROM __potato_copy_tmp"
-                ))
+        let (missing_target_cols, source_only_cols) = if total_rows > 0 {
+            self.insert_projected_copy_batches(table_name, &batches)
                 .await?
-                .collect()
-                .await?;
-            self.ctx.deregister_table("__potato_copy_tmp")?;
-        }
+        } else {
+            (0, 0)
+        };
 
         self.validate_not_null_table(table_name).await?;
         self.validate_table_constraints(table_name).await?;
@@ -6546,6 +6235,156 @@ impl PotatoDB {
         Ok(())
     }
 
+    async fn fetch_existing_conflict_keys(
+        &self,
+        table_name: &str,
+        conflict_columns: &[String],
+        source_rows: &[UpsertRow],
+    ) -> Result<HashSet<String>, BoxError> {
+        let mut conflict_predicates = Vec::new();
+        let mut seen_conflict_keys = HashSet::new();
+        for row in source_rows {
+            if !seen_conflict_keys.insert(row.conflict_key.clone()) {
+                continue;
+            }
+            let pred = conflict_columns
+                .iter()
+                .zip(row.conflict_values.iter())
+                .map(|(c, v)| format!("\"{c}\" = {v}"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            conflict_predicates.push(format!("({pred})"));
+        }
+
+        let mut existing_conflict_keys = HashSet::new();
+        if !conflict_predicates.is_empty() {
+            let conflict_sql = format!(
+                "SELECT * FROM \"{table_name}\" WHERE {}",
+                conflict_predicates.join(" OR ")
+            );
+            let conflict_batches = self.ctx.sql(&conflict_sql).await?.collect().await?;
+            for batch in &conflict_batches {
+                for row in 0..batch.num_rows() {
+                    let key = conflict_columns
+                        .iter()
+                        .map(|c| {
+                            batch.schema().index_of(c).map_or_else(
+                                |_| "NULL".to_string(),
+                                |idx| array_value_to_sql_literal(batch.column(idx).as_ref(), row),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\x1f");
+                    existing_conflict_keys.insert(key);
+                }
+            }
+        }
+        Ok(existing_conflict_keys)
+    }
+
+    async fn validate_pk_or_unique_batch(
+        &mut self,
+        spec: UniqueCheckSpec<'_>,
+        column_positions: &HashMap<&str, usize>,
+        batches: &[RecordBatch],
+    ) -> Result<Option<(String, Vec<Vec<String>>)>, BoxError> {
+        let mut seen = HashSet::new();
+        let mut values_for_lookup: Vec<Vec<String>> = Vec::new();
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                let tuple: Vec<String> = spec
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        let idx = column_positions[c.as_str()];
+                        array_value_to_sql_literal(batch.column(idx).as_ref(), row)
+                    })
+                    .collect();
+                if tuple.iter().any(|v| v == "NULL") {
+                    if spec.allow_nulls {
+                        continue;
+                    }
+                    return Err(spec.err_msg.into());
+                }
+                if !seen.insert(tuple.join("\x1f")) {
+                    return Err(spec.err_msg.into());
+                }
+                values_for_lookup.push(tuple);
+            }
+        }
+
+        if values_for_lookup.is_empty() {
+            return Ok(None);
+        }
+        self.check_uniqueness_against_table_cached(
+            &spec.cache_key,
+            spec.table_name,
+            spec.columns,
+            &values_for_lookup,
+            spec.allow_nulls,
+            &spec.err_msg,
+        )
+        .await?;
+        Ok(Some((spec.cache_key, values_for_lookup)))
+    }
+
+    async fn validate_check_batch(
+        &self,
+        table_name: &str,
+        name: &str,
+        expr: &str,
+        target_columns: &[String],
+        batches: &[RecordBatch],
+    ) -> Result<bool, BoxError> {
+        let non_empty: Vec<&RecordBatch> = batches.iter().filter(|b| b.num_rows() > 0).collect();
+        if non_empty.is_empty() {
+            return Ok(true);
+        }
+        if non_empty[0].num_columns() != target_columns.len() {
+            self.validate_check_constraints(table_name).await?;
+            return Ok(false);
+        }
+        let schema = non_empty[0].schema();
+        let all_batches: Vec<RecordBatch> = non_empty.into_iter().cloned().collect();
+        let tmp_name = format!(
+            "__potato_check_tmp_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let mem = MemTable::try_new(schema.clone(), vec![all_batches])?;
+        self.ctx.register_table(&tmp_name, Arc::new(mem))?;
+        let select_cols = target_columns
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let source = schema.field(i).name();
+                format!("\"{source}\" AS \"{target}\"")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let check_sql = format!(
+            "SELECT COUNT(*) AS c FROM (SELECT {select_cols} FROM \"{tmp_name}\") AS __potato_chk WHERE NOT ({expr})"
+        );
+        let check_res = self.ctx.sql(&check_sql).await;
+        let violating = if let Ok(df) = check_res {
+            let out = df.collect().await?;
+            scalar_count(&out)
+        } else {
+            let _ = self.ctx.deregister_table(&tmp_name);
+            self.validate_check_constraints(table_name).await?;
+            return Ok(false);
+        };
+        let _ = self.ctx.deregister_table(&tmp_name);
+        if violating > 0 {
+            return Err(format!(
+                "CHECK constraint violation '{name}' on '{table_name}' ({violating} row(s))"
+            )
+            .into());
+        }
+        Ok(true)
+    }
+
     async fn validate_constraints_batch(
         &mut self,
         table_name: &str,
@@ -6571,7 +6410,8 @@ impl PotatoDB {
 
         for constraint in &constraints {
             match constraint {
-                CatalogTableConstraint::PrimaryKey { columns } => {
+                CatalogTableConstraint::PrimaryKey { columns }
+                | CatalogTableConstraint::Unique { columns, .. } => {
                     if !matches!(phase, ConstraintValidationPhase::BeforeInsert) {
                         continue;
                     }
@@ -6584,164 +6424,42 @@ impl PotatoDB {
                             .await
                             .map(|()| Vec::new());
                     }
-
-                    let mut seen = HashSet::new();
-                    let mut values_for_lookup: Vec<Vec<String>> = Vec::new();
-                    for batch in batches {
-                        for row in 0..batch.num_rows() {
-                            let tuple: Vec<String> = columns
-                                .iter()
-                                .map(|c| {
-                                    let idx = column_positions[c.as_str()];
-                                    array_value_to_sql_literal(batch.column(idx).as_ref(), row)
-                                })
-                                .collect();
-                            if tuple.iter().any(|v| v == "NULL") {
-                                return Err(format!(
-                                    "PRIMARY KEY violation on '{table_name}' for ({})",
-                                    columns.join(", ")
-                                )
-                                .into());
-                            }
-                            let key = tuple.join("\x1f");
-                            if !seen.insert(key) {
-                                return Err(format!(
-                                    "PRIMARY KEY violation on '{table_name}' for ({})",
-                                    columns.join(", ")
-                                )
-                                .into());
-                            }
-                            values_for_lookup.push(tuple);
-                        }
-                    }
-
-                    if !values_for_lookup.is_empty() {
-                        let err_msg = format!(
-                            "PRIMARY KEY violation on '{table_name}' for ({})",
-                            columns.join(", ")
-                        );
-                        let ck = Self::uniqueness_cache_key_pk(table_name, columns);
-                        self.check_uniqueness_against_table_cached(
-                            &ck,
+                    let spec = match constraint {
+                        CatalogTableConstraint::PrimaryKey { columns } => UniqueCheckSpec {
                             table_name,
                             columns,
-                            &values_for_lookup,
-                            false,
-                            &err_msg,
-                        )
-                        .await?;
-                        merges.push((ck, values_for_lookup));
-                    }
-                }
-                CatalogTableConstraint::Unique { name, columns } => {
-                    if !matches!(phase, ConstraintValidationPhase::BeforeInsert) {
-                        continue;
-                    }
-                    if columns
-                        .iter()
-                        .any(|c| !column_positions.contains_key(c.as_str()))
+                            allow_nulls: false,
+                            cache_key: Self::uniqueness_cache_key_pk(table_name, columns),
+                            err_msg: format!(
+                                "PRIMARY KEY violation on '{table_name}' for ({})",
+                                columns.join(", ")
+                            ),
+                        },
+                        CatalogTableConstraint::Unique { name, columns } => UniqueCheckSpec {
+                            table_name,
+                            columns,
+                            allow_nulls: true,
+                            cache_key: Self::uniqueness_cache_key_unique(table_name, name),
+                            err_msg: format!(
+                                "UNIQUE constraint violation '{name}' on '{table_name}'"
+                            ),
+                        },
+                        _ => unreachable!(),
+                    };
+                    if let Some(m) = self
+                        .validate_pk_or_unique_batch(spec, &column_positions, batches)
+                        .await?
                     {
-                        return self
-                            .validate_table_constraints(table_name)
-                            .await
-                            .map(|()| Vec::new());
-                    }
-
-                    let mut seen = HashSet::new();
-                    let mut values_for_lookup: Vec<Vec<String>> = Vec::new();
-                    for batch in batches {
-                        for row in 0..batch.num_rows() {
-                            let tuple: Vec<String> = columns
-                                .iter()
-                                .map(|c| {
-                                    let idx = column_positions[c.as_str()];
-                                    array_value_to_sql_literal(batch.column(idx).as_ref(), row)
-                                })
-                                .collect();
-                            if tuple.iter().any(|v| v == "NULL") {
-                                continue;
-                            }
-                            let key = tuple.join("\x1f");
-                            if !seen.insert(key) {
-                                return Err(format!(
-                                    "UNIQUE constraint violation '{name}' on '{table_name}'"
-                                )
-                                .into());
-                            }
-                            values_for_lookup.push(tuple);
-                        }
-                    }
-
-                    if !values_for_lookup.is_empty() {
-                        let err_msg =
-                            format!("UNIQUE constraint violation '{name}' on '{table_name}'");
-                        let ck = Self::uniqueness_cache_key_unique(table_name, name);
-                        self.check_uniqueness_against_table_cached(
-                            &ck,
-                            table_name,
-                            columns,
-                            &values_for_lookup,
-                            true,
-                            &err_msg,
-                        )
-                        .await?;
-                        merges.push((ck, values_for_lookup));
+                        merges.push(m);
                     }
                 }
                 CatalogTableConstraint::Check { name, expr } => {
-                    if !matches!(phase, ConstraintValidationPhase::BeforeInsert) {
-                        continue;
-                    }
-                    let non_empty: Vec<&RecordBatch> =
-                        batches.iter().filter(|b| b.num_rows() > 0).collect();
-                    if non_empty.is_empty() {
-                        continue;
-                    }
-                    if non_empty[0].num_columns() != target_columns.len() {
-                        return self
-                            .validate_check_constraints(table_name)
-                            .await
-                            .map(|()| Vec::new());
-                    }
-                    let schema = non_empty[0].schema();
-                    let all_batches: Vec<RecordBatch> = non_empty.into_iter().cloned().collect();
-                    let tmp_name = format!(
-                        "__potato_check_tmp_{}",
-                        SystemTime::now()
-                            .duration_since(SystemTime::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_nanos())
-                    );
-                    let mem = MemTable::try_new(schema.clone(), vec![all_batches])?;
-                    self.ctx.register_table(&tmp_name, Arc::new(mem))?;
-                    let select_cols = target_columns
-                        .iter()
-                        .enumerate()
-                        .map(|(i, target)| {
-                            let source = schema.field(i).name();
-                            format!("\"{source}\" AS \"{target}\"")
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let check_sql = format!(
-                        "SELECT COUNT(*) AS c FROM (SELECT {select_cols} FROM \"{tmp_name}\") AS __potato_chk WHERE NOT ({expr})"
-                    );
-                    let check_res = self.ctx.sql(&check_sql).await;
-                    let violating = if let Ok(df) = check_res {
-                        let out = df.collect().await?;
-                        scalar_count(&out)
-                    } else {
-                        let _ = self.ctx.deregister_table(&tmp_name);
-                        return self
-                            .validate_check_constraints(table_name)
-                            .await
-                            .map(|()| Vec::new());
-                    };
-                    let _ = self.ctx.deregister_table(&tmp_name);
-                    if violating > 0 {
-                        return Err(format!(
-                            "CHECK constraint violation '{name}' on '{table_name}' ({violating} row(s))"
-                        )
-                        .into());
+                    if matches!(phase, ConstraintValidationPhase::BeforeInsert)
+                        && !self
+                            .validate_check_batch(table_name, name, expr, target_columns, batches)
+                            .await?
+                    {
+                        return Ok(Vec::new());
                     }
                 }
                 CatalogTableConstraint::ForeignKey {
@@ -6751,41 +6469,15 @@ impl PotatoDB {
                     ref_columns,
                     ..
                 } => {
-                    if !matches!(phase, ConstraintValidationPhase::AfterInsert) {
-                        continue;
-                    }
-                    if columns.len() != ref_columns.len() || columns.is_empty() {
-                        return Err(format!(
-                            "FOREIGN KEY '{name}' on '{table_name}' has invalid column mapping"
+                    if matches!(phase, ConstraintValidationPhase::AfterInsert) {
+                        self.check_foreign_key_constraint(
+                            table_name,
+                            name,
+                            columns,
+                            ref_table,
+                            ref_columns,
                         )
-                        .into());
-                    }
-                    let predicates = columns
-                        .iter()
-                        .zip(ref_columns.iter())
-                        .map(|(c, rc)| format!("child.\"{c}\" = parent.\"{rc}\""))
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    let non_null = columns
-                        .iter()
-                        .map(|c| format!("child.\"{c}\" IS NOT NULL"))
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    let null_ref = ref_columns
-                        .iter()
-                        .map(|rc| format!("parent.\"{rc}\" IS NULL"))
-                        .collect::<Vec<_>>()
-                        .join(" OR ");
-                    let fk_sql = format!(
-                        "SELECT COUNT(*) AS c FROM \"{table_name}\" child LEFT JOIN \"{ref_table}\" parent ON {predicates} WHERE ({non_null}) AND ({null_ref})"
-                    );
-                    let fk_df = self.ctx.sql(&fk_sql).await?;
-                    let fk_batches = fk_df.collect().await?;
-                    if scalar_count(&fk_batches) > 0 {
-                        return Err(format!(
-                            "FOREIGN KEY violation '{name}' on '{table_name}' referencing '{ref_table}'"
-                        )
-                        .into());
+                        .await?;
                     }
                 }
             }
@@ -6835,6 +6527,49 @@ impl PotatoDB {
         Ok(())
     }
 
+    async fn check_foreign_key_constraint(
+        &self,
+        table_name: &str,
+        name: &str,
+        columns: &[String],
+        ref_table: &str,
+        ref_columns: &[String],
+    ) -> Result<(), BoxError> {
+        if columns.len() != ref_columns.len() || columns.is_empty() {
+            return Err(format!(
+                "FOREIGN KEY '{name}' on '{table_name}' has invalid column mapping"
+            )
+            .into());
+        }
+        let predicates = columns
+            .iter()
+            .zip(ref_columns.iter())
+            .map(|(c, rc)| format!("child.\"{c}\" = parent.\"{rc}\""))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let non_null = columns
+            .iter()
+            .map(|c| format!("child.\"{c}\" IS NOT NULL"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let null_ref = ref_columns
+            .iter()
+            .map(|rc| format!("parent.\"{rc}\" IS NULL"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let fk_sql = format!(
+            "SELECT COUNT(*) AS c FROM \"{table_name}\" child LEFT JOIN \"{ref_table}\" parent ON {predicates} WHERE ({non_null}) AND ({null_ref})"
+        );
+        let fk_batches = self.ctx.sql(&fk_sql).await?.collect().await?;
+        if scalar_count(&fk_batches) > 0 {
+            return Err(format!(
+                "FOREIGN KEY violation '{name}' on '{table_name}' referencing '{ref_table}'"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     async fn validate_table_constraints(&self, table_name: &str) -> Result<(), BoxError> {
         let Some(meta) = self.catalog.tables.get(table_name) else {
             return Ok(());
@@ -6847,10 +6582,8 @@ impl PotatoDB {
                         let null_sql = format!(
                             "SELECT COUNT(*) AS c FROM \"{table_name}\" WHERE \"{col}\" IS NULL"
                         );
-                        let null_df = self.ctx.sql(&null_sql).await?;
-                        let null_batches = null_df.collect().await?;
-                        let null_rows = scalar_count(&null_batches);
-                        if null_rows > 0 {
+                        let null_batches = self.ctx.sql(&null_sql).await?.collect().await?;
+                        if scalar_count(&null_batches) > 0 {
                             return Err(format!(
                                 "PRIMARY KEY violation on '{table_name}': column '{col}' contains NULL"
                             )
@@ -6866,8 +6599,7 @@ impl PotatoDB {
                     let dup_sql = format!(
                         "SELECT COUNT(*) AS c FROM (SELECT {group_cols} FROM \"{table_name}\" GROUP BY {group_cols} HAVING COUNT(*) > 1) AS dup"
                     );
-                    let dup_df = self.ctx.sql(&dup_sql).await?;
-                    let dup_batches = dup_df.collect().await?;
+                    let dup_batches = self.ctx.sql(&dup_sql).await?.collect().await?;
                     if scalar_count(&dup_batches) > 0 {
                         return Err(format!(
                             "PRIMARY KEY violation on '{table_name}' for ({})",
@@ -6885,8 +6617,7 @@ impl PotatoDB {
                     let dup_sql = format!(
                         "SELECT COUNT(*) AS c FROM (SELECT {group_cols} FROM \"{table_name}\" GROUP BY {group_cols} HAVING COUNT(*) > 1) AS dup"
                     );
-                    let dup_df = self.ctx.sql(&dup_sql).await?;
-                    let dup_batches = dup_df.collect().await?;
+                    let dup_batches = self.ctx.sql(&dup_sql).await?.collect().await?;
                     if scalar_count(&dup_batches) > 0 {
                         return Err(format!(
                             "UNIQUE constraint violation '{name}' on '{table_name}'"
@@ -6902,39 +6633,14 @@ impl PotatoDB {
                     ref_columns,
                     ..
                 } => {
-                    if columns.len() != ref_columns.len() || columns.is_empty() {
-                        return Err(format!(
-                            "FOREIGN KEY '{name}' on '{table_name}' has invalid column mapping"
-                        )
-                        .into());
-                    }
-                    let predicates = columns
-                        .iter()
-                        .zip(ref_columns.iter())
-                        .map(|(c, rc)| format!("child.\"{c}\" = parent.\"{rc}\""))
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    let non_null = columns
-                        .iter()
-                        .map(|c| format!("child.\"{c}\" IS NOT NULL"))
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    let null_ref = ref_columns
-                        .iter()
-                        .map(|rc| format!("parent.\"{rc}\" IS NULL"))
-                        .collect::<Vec<_>>()
-                        .join(" OR ");
-                    let fk_sql = format!(
-                        "SELECT COUNT(*) AS c FROM \"{table_name}\" child LEFT JOIN \"{ref_table}\" parent ON {predicates} WHERE ({non_null}) AND ({null_ref})"
-                    );
-                    let fk_df = self.ctx.sql(&fk_sql).await?;
-                    let fk_batches = fk_df.collect().await?;
-                    if scalar_count(&fk_batches) > 0 {
-                        return Err(format!(
-                            "FOREIGN KEY violation '{name}' on '{table_name}' referencing '{ref_table}'"
-                        )
-                        .into());
-                    }
+                    self.check_foreign_key_constraint(
+                        table_name,
+                        name,
+                        columns,
+                        ref_table,
+                        ref_columns,
+                    )
+                    .await?;
                 }
             }
         }
@@ -7211,14 +6917,20 @@ fn parse_alter_table_rename(sql: &str) -> Option<(String, String)> {
     }
 }
 
+/// Parsed `ALTER TABLE ... SET (retention = ...)` directive.
+enum RetentionSetting {
+    Clear,
+    Set(u64),
+}
+
 /// Parses `ALTER TABLE ... SET (retention = '30 days')` into seconds.
-fn parse_retention_setting(sql: &str) -> Option<Option<u64>> {
+fn parse_retention_setting(sql: &str) -> Option<RetentionSetting> {
     let lower = sql.to_lowercase();
     if !lower.starts_with("alter table") || !lower.contains("retention") {
         return None;
     }
     if lower.contains("retention = null") {
-        return Some(None);
+        return Some(RetentionSetting::Clear);
     }
 
     let first_quote = sql.find('\'')?;
@@ -7237,7 +6949,7 @@ fn parse_retention_setting(sql: &str) -> Option<Option<u64>> {
         "minute" | "minutes" => amount.saturating_mul(60),
         _ => amount,
     };
-    Some(Some(seconds))
+    Some(RetentionSetting::Set(seconds))
 }
 
 fn parse_create_function(sql: &str) -> Result<UdfDef, BoxError> {
@@ -7507,151 +7219,495 @@ fn extract_dollar_quoted_body(sql: &str) -> Option<String> {
 /// replaced with `CAST(date_part('epoch', (a - b)) / 86400 AS BIGINT)`.
 /// If the subtraction was numeric the retry will fail harmlessly and the
 /// original error is returned to the caller.
-fn rewrite_date_subtraction_sql(sql: &str) -> Option<String> {
-    use sqlparser::ast::{
-        BinaryOperator, CastKind, DataType as SqlDT, Expr as SqlE, FunctionArg, FunctionArgExpr,
-        FunctionArguments, ObjectNamePart, Query, SelectItem, SetExpr,
-    };
+#[derive(Clone)]
+struct UpsertRow {
+    values: HashMap<String, String>,
+    row_values_sql: Vec<String>,
+    conflict_values: Vec<String>,
+    conflict_key: String,
+}
 
-    fn rewrite_expr(e: &mut SqlE) {
-        match e {
-            SqlE::BinaryOp {
-                op: BinaryOperator::Minus,
-                ..
-            } => {
-                let original = e.clone();
-                let epoch_lit =
-                    SqlE::Value(sqlparser::ast::Value::SingleQuotedString("epoch".into()).into());
-                let date_part_fn = SqlE::Function(sqlparser::ast::Function {
-                    name: sqlparser::ast::ObjectName(vec![ObjectNamePart::Identifier(
-                        sqlparser::ast::Ident::new("date_part"),
-                    )]),
-                    uses_odbc_syntax: false,
-                    parameters: FunctionArguments::None,
-                    args: FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
-                        duplicate_treatment: None,
-                        args: vec![
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr(epoch_lit)),
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlE::Nested(Box::new(
-                                original,
-                            )))),
-                        ],
-                        clauses: vec![],
-                    }),
-                    filter: None,
-                    null_treatment: None,
-                    over: None,
-                    within_group: vec![],
-                });
-                let divided = SqlE::BinaryOp {
-                    left: Box::new(date_part_fn),
-                    op: BinaryOperator::Divide,
-                    right: Box::new(SqlE::Value(
-                        sqlparser::ast::Value::Number("86400".into(), false).into(),
-                    )),
-                };
-                *e = SqlE::Cast {
-                    expr: Box::new(SqlE::Nested(Box::new(divided))),
-                    data_type: SqlDT::BigInt(None),
-                    format: None,
-                    kind: CastKind::Cast,
-                };
+fn env_parse_opt<T: std::str::FromStr>(key: &str) -> Option<T> {
+    std::env::var(key).ok().and_then(|v| v.parse::<T>().ok())
+}
+
+fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
+    env_parse_opt(key).unwrap_or(default)
+}
+
+fn init_object_store(
+    ctx: &SessionContext,
+    data_url: &str,
+    s3_config: Option<&S3Config>,
+) -> Result<(Arc<dyn ObjectStore>, DataLocationKind, String, String), BoxError> {
+    if data_url.starts_with("s3://") {
+        let parsed = Url::parse(data_url)?;
+        let bucket = parsed
+            .host_str()
+            .ok_or("Missing bucket name in S3 URL")?
+            .to_string();
+        let prefix = parsed
+            .path()
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .to_string();
+
+        let mut builder = AmazonS3Builder::from_env().with_bucket_name(&bucket);
+        if let Some(cfg) = s3_config {
+            if let Some(ref endpoint) = cfg.endpoint {
+                builder = builder.with_endpoint(endpoint);
             }
-            _ => {
-                visit_expr_children_mut(e, rewrite_expr);
+            if let Some(ref region) = cfg.region {
+                builder = builder.with_region(region);
+            }
+            if cfg.allow_http {
+                builder = builder.with_allow_http(true);
             }
         }
+
+        let s3: Arc<dyn ObjectStore> = Arc::new(builder.build()?);
+        let bucket_url = Url::parse(&format!("s3://{bucket}"))?;
+        ctx.register_object_store(&bucket_url, s3.clone());
+        let normalized =
+            format!("s3://{bucket}") + if prefix.is_empty() { "" } else { "/" } + &prefix;
+        Ok((s3, DataLocationKind::S3, prefix, normalized))
+    } else if let Some((host, prefix)) = try_parse_memory_url(data_url)? {
+        let memory_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let bucket_url = Url::parse(&format!("memory://{host}/"))?;
+        ctx.register_object_store(&bucket_url, memory_store.clone());
+        let normalized = memory_data_url(&host, &prefix);
+        Ok((memory_store, DataLocationKind::Memory, prefix, normalized))
+    } else {
+        let abs_path = PathBuf::from(data_url);
+        std::fs::create_dir_all(&abs_path)?;
+        let abs_path = abs_path.canonicalize()?;
+        // On Windows, canonicalize() returns paths with the \\?\ extended-length
+        // prefix which disables path normalization (forward slashes are not
+        // treated as separators).  Strip the prefix so that the rest of the
+        // engine can safely join paths with `/`.
+        #[cfg(windows)]
+        let abs_path = {
+            let s = abs_path.to_string_lossy();
+            s.strip_prefix(r"\\?\").map_or(abs_path, PathBuf::from)
+        };
+        let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&abs_path)?);
+        let normalized = abs_path.to_string_lossy().to_string();
+        Ok((local, DataLocationKind::Local, String::new(), normalized))
+    }
+}
+
+struct OpenedWals {
+    wal: Option<Wal>,
+    arrow_wal: Option<ArrowWal>,
+    replay_entries: Vec<potatodb_wal::WalEntry>,
+}
+
+struct UniqueCheckSpec<'a> {
+    table_name: &'a str,
+    columns: &'a [String],
+    allow_nulls: bool,
+    cache_key: String,
+    err_msg: String,
+}
+
+fn open_wals(wal_base_dir: Option<&std::path::Path>) -> Result<OpenedWals, BoxError> {
+    let Some(wal_base_dir) = wal_base_dir else {
+        return Ok(OpenedWals {
+            wal: None,
+            arrow_wal: None,
+            replay_entries: Vec::new(),
+        });
+    };
+    std::fs::create_dir_all(wal_base_dir)?;
+
+    let wal_path = wal_base_dir.join("wal.log");
+    let replay_entries = Wal::recover(&wal_path)?;
+    let wal = Some(Wal::open(&wal_path)?);
+    let arrow_wal_dir = wal_base_dir.join("_arrow_wal");
+    let arrow_wal_sync = std::env::var("POTATODB_ARROW_WAL_SYNC")
+        .unwrap_or_else(|_| "always".to_string())
+        .to_ascii_lowercase();
+    let arrow_wal_sync_every_n = env_parse_opt::<u64>("POTATODB_ARROW_WAL_SYNC_EVERY_N");
+    let arrow_wal_sync_ms = env_parse_opt::<u64>("POTATODB_ARROW_WAL_SYNC_MS");
+    let arrow_wal_scratch_bytes = env_parse("POTATODB_ARROW_WAL_SCRATCH_BYTES", 4 * 1024 * 1024);
+
+    let arrow_wal_sync_policy = match arrow_wal_sync.as_str() {
+        "never" | "none" | "off" => potatodb_wal::ArrowWalSyncPolicy::Never,
+        "always" => potatodb_wal::ArrowWalSyncPolicy::Always,
+        "every_n" | "everyn" => {
+            potatodb_wal::ArrowWalSyncPolicy::EveryNAppends(arrow_wal_sync_every_n.unwrap_or(10))
+        }
+        "every_ms" | "everyms" | "interval" => potatodb_wal::ArrowWalSyncPolicy::EveryInterval(
+            Duration::from_millis(arrow_wal_sync_ms.unwrap_or(10)),
+        ),
+        _ => arrow_wal_sync_every_n.map_or_else(
+            || {
+                arrow_wal_sync_ms.map_or(potatodb_wal::ArrowWalSyncPolicy::Always, |ms| {
+                    potatodb_wal::ArrowWalSyncPolicy::EveryInterval(Duration::from_millis(ms))
+                })
+            },
+            potatodb_wal::ArrowWalSyncPolicy::EveryNAppends,
+        ),
+    };
+
+    let arrow_wal_cfg = potatodb_wal::ArrowWalConfig {
+        sync_policy: arrow_wal_sync_policy,
+        scratch_capacity_bytes: arrow_wal_scratch_bytes,
+    };
+    let arrow_wal = Some(ArrowWal::open_with_config(&arrow_wal_dir, arrow_wal_cfg)?);
+    Ok(OpenedWals {
+        wal,
+        arrow_wal,
+        replay_entries,
+    })
+}
+
+fn seed_default_user(catalog: &mut Catalog, current_user: &str) {
+    if catalog.users.is_empty() {
+        catalog.users.insert(
+            current_user.to_string(),
+            potatodb_catalog::UserDef {
+                name: current_user.to_string(),
+                password: String::new(),
+            },
+        );
+        catalog.roles.insert(
+            "admin".to_string(),
+            potatodb_catalog::RoleDef {
+                name: "admin".to_string(),
+                privileges: vec![potatodb_catalog::Privilege {
+                    kind: "ALL".to_string(),
+                    table: None,
+                }],
+            },
+        );
+        catalog
+            .user_roles
+            .insert(current_user.to_string(), vec!["admin".to_string()]);
+    }
+}
+
+fn resolve_index_columns(
+    create: &sqlparser::ast::CreateIndex,
+    table_name: &str,
+    table_meta: &TableMeta,
+) -> Result<Vec<IndexColumn>, BoxError> {
+    let index_columns: Vec<IndexColumn> = create
+        .columns
+        .iter()
+        .map(|ob| {
+            let col_name = ob.column.expr.to_string();
+            if !table_meta.columns.iter().any(|c| c.name == col_name) {
+                return Err(format!("Column '{col_name}' does not exist in '{table_name}'").into());
+            }
+            Ok(IndexColumn {
+                name: col_name,
+                ascending: ob.column.options.asc.unwrap_or(true),
+            })
+        })
+        .collect::<Result<Vec<_>, BoxError>>()?;
+    if index_columns.is_empty() {
+        return Err("Index requires at least one column".into());
+    }
+    Ok(index_columns)
+}
+
+fn apply_alter_table_operation(
+    table_name: &str,
+    meta: &mut TableMeta,
+    op: &AlterTableOperation,
+) -> Result<String, BoxError> {
+    match op {
+        AlterTableOperation::AddColumn {
+            column_def,
+            if_not_exists,
+            ..
+        } => {
+            let col = sql_column_to_catalog(column_def);
+            if meta.columns.iter().any(|c| c.name == col.name) {
+                if *if_not_exists {
+                    return Ok(format!("Column '{}' already exists, skipping.", col.name));
+                }
+                return Err(
+                    format!("Column '{}' already exists in '{table_name}'", col.name).into(),
+                );
+            }
+            let name = col.name.clone();
+            meta.columns.push(col);
+            Ok(format!("Column '{name}' added."))
+        }
+        AlterTableOperation::DropColumn {
+            column_names,
+            if_exists: col_if_exists,
+            ..
+        } => {
+            let col_name = column_names.first().map_or_default(|c| c.value.clone());
+            if !meta.columns.iter().any(|c| c.name == col_name) {
+                if *col_if_exists {
+                    return Ok(format!("Column '{col_name}' does not exist, skipping."));
+                }
+                return Err(format!("Column '{col_name}' does not exist in '{table_name}'").into());
+            }
+            meta.columns.retain(|c| c.name != col_name);
+            Ok(format!("Column '{col_name}' dropped."))
+        }
+        AlterTableOperation::RenameColumn {
+            old_column_name,
+            new_column_name,
+        } => {
+            let old_name = old_column_name.value.clone();
+            let new_name = new_column_name.value.clone();
+            let Some(col) = meta.columns.iter_mut().find(|c| c.name == old_name) else {
+                return Err(format!("Column '{old_name}' does not exist in '{table_name}'").into());
+            };
+            col.name.clone_from(&new_name);
+            Ok(format!("Column '{old_name}' renamed to '{new_name}'."))
+        }
+        other => Err(format!("Unsupported ALTER TABLE operation: {other}").into()),
+    }
+}
+
+fn build_upsert_case_expr(
+    col_name: &str,
+    expr_template: &str,
+    conflict_columns: &[String],
+    update_rows: &[UpsertRow],
+    selection: Option<&sqlparser::ast::Expr>,
+) -> String {
+    let mut when_clauses = Vec::new();
+    for row in update_rows {
+        let mut apply_predicate = conflict_columns
+            .iter()
+            .zip(row.conflict_values.iter())
+            .map(|(col, v)| format!("\"{col}\" = {v}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+
+        if let Some(sel) = selection {
+            let mut sel_expr = sel.to_string();
+            for (k, v) in &row.values {
+                sel_expr = sel_expr.replace(&format!("EXCLUDED.{k}"), v);
+                sel_expr = sel_expr.replace(&format!("excluded.{k}"), v);
+            }
+            apply_predicate = format!("({apply_predicate}) AND ({sel_expr})");
+        }
+
+        let mut expr = expr_template.to_string();
+        for (k, v) in &row.values {
+            expr = expr.replace(&format!("EXCLUDED.{k}"), v);
+            expr = expr.replace(&format!("excluded.{k}"), v);
+        }
+        when_clauses.push(format!("WHEN ({apply_predicate}) THEN ({expr})"));
     }
 
-    fn visit_expr_children_mut(e: &mut SqlE, f: fn(&mut SqlE)) {
-        match e {
-            SqlE::Nested(inner) | SqlE::UnaryOp { expr: inner, .. } => f(inner),
-            SqlE::BinaryOp { left, right, .. } => {
-                f(left);
-                f(right);
+    if when_clauses.is_empty() {
+        format!("\"{col_name}\"")
+    } else {
+        format!(
+            "CASE {} ELSE \"{col_name}\" END AS \"{col_name}\"",
+            when_clauses.join(" ")
+        )
+    }
+}
+
+fn resolve_merge_source(
+    source: &TableFactor,
+) -> Result<(String, Option<String>, Option<String>), BoxError> {
+    match source {
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => Ok((
+            subquery.to_string(),
+            alias.as_ref().map(|a| a.name.value.clone()),
+            None,
+        )),
+        TableFactor::Table { name, alias, .. } => Ok((
+            format!("SELECT * FROM {name}"),
+            alias.as_ref().map(|a| a.name.value.clone()),
+            Some(name.to_string().trim_matches('"').to_string()),
+        )),
+        _ => Err("Unsupported MERGE source type".into()),
+    }
+}
+
+fn collect_upsert_rows(
+    source_batches: &[RecordBatch],
+    target_columns: &[String],
+    conflict_columns: &[String],
+) -> Vec<UpsertRow> {
+    let mut source_rows = Vec::new();
+    for batch in source_batches {
+        for row in 0..batch.num_rows() {
+            let mut value_map = HashMap::new();
+            let mut row_values_sql = Vec::new();
+            for (idx, col_name) in target_columns.iter().enumerate() {
+                let literal = array_value_to_sql_literal(batch.column(idx).as_ref(), row);
+                value_map.insert(col_name.clone(), literal.clone());
+                row_values_sql.push(literal);
             }
-            SqlE::Cast { expr, .. } => f(expr),
-            SqlE::Case {
-                operand,
-                conditions,
-                else_result,
-                ..
-            } => {
-                if let Some(o) = operand {
-                    f(o);
-                }
-                for cw in conditions {
-                    f(&mut cw.condition);
-                    f(&mut cw.result);
-                }
-                if let Some(el) = else_result {
-                    f(el);
-                }
+            let conflict_values: Vec<String> = conflict_columns
+                .iter()
+                .map(|c| {
+                    value_map
+                        .get(c)
+                        .cloned()
+                        .unwrap_or_else(|| "NULL".to_string())
+                })
+                .collect();
+            let conflict_key = conflict_values.join("\x1f");
+            source_rows.push(UpsertRow {
+                values: value_map,
+                row_values_sql,
+                conflict_values,
+                conflict_key,
+            });
+        }
+    }
+    source_rows
+}
+
+fn rewrite_date_expr(e: &mut sqlparser::ast::Expr) {
+    use sqlparser::ast::{
+        BinaryOperator, CastKind, DataType as SqlDT, Expr as SqlE, FunctionArg, FunctionArgExpr,
+        FunctionArguments, ObjectNamePart,
+    };
+    if matches!(
+        e,
+        SqlE::BinaryOp {
+            op: BinaryOperator::Minus,
+            ..
+        }
+    ) {
+        let original = e.clone();
+        let epoch_lit =
+            SqlE::Value(sqlparser::ast::Value::SingleQuotedString("epoch".into()).into());
+        let date_part_fn = SqlE::Function(sqlparser::ast::Function {
+            name: sqlparser::ast::ObjectName(vec![ObjectNamePart::Identifier(
+                sqlparser::ast::Ident::new("date_part"),
+            )]),
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
+                duplicate_treatment: None,
+                args: vec![
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(epoch_lit)),
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlE::Nested(Box::new(original)))),
+                ],
+                clauses: vec![],
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: vec![],
+        });
+        let divided = SqlE::BinaryOp {
+            left: Box::new(date_part_fn),
+            op: BinaryOperator::Divide,
+            right: Box::new(SqlE::Value(
+                sqlparser::ast::Value::Number("86400".into(), false).into(),
+            )),
+        };
+        *e = SqlE::Cast {
+            expr: Box::new(SqlE::Nested(Box::new(divided))),
+            data_type: SqlDT::BigInt(None),
+            format: None,
+            kind: CastKind::Cast,
+        };
+    } else {
+        visit_date_expr_children_mut(e, rewrite_date_expr);
+    }
+}
+
+fn visit_date_expr_children_mut(e: &mut sqlparser::ast::Expr, f: fn(&mut sqlparser::ast::Expr)) {
+    use sqlparser::ast::{Expr as SqlE, FunctionArg, FunctionArgExpr, FunctionArguments};
+    match e {
+        SqlE::Nested(inner) | SqlE::UnaryOp { expr: inner, .. } => f(inner),
+        SqlE::BinaryOp { left, right, .. } => {
+            f(left);
+            f(right);
+        }
+        SqlE::Cast { expr, .. } => f(expr),
+        SqlE::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                f(o);
             }
-            SqlE::Between {
-                expr, low, high, ..
-            } => {
-                f(expr);
-                f(low);
-                f(high);
+            for cw in conditions {
+                f(&mut cw.condition);
+                f(&mut cw.result);
             }
-            SqlE::Function(func) => {
-                if let FunctionArguments::List(ref mut list) = func.args {
-                    for arg in &mut list.args {
-                        match arg {
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr(ex))
-                            | FunctionArg::Named {
-                                arg: FunctionArgExpr::Expr(ex),
-                                ..
-                            } => f(ex),
-                            _ => {}
-                        }
+            if let Some(el) = else_result {
+                f(el);
+            }
+        }
+        SqlE::Between {
+            expr, low, high, ..
+        } => {
+            f(expr);
+            f(low);
+            f(high);
+        }
+        SqlE::Function(func) => {
+            if let FunctionArguments::List(ref mut list) = func.args {
+                for arg in &mut list.args {
+                    match arg {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(ex))
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(ex),
+                            ..
+                        } => f(ex),
+                        _ => {}
                     }
                 }
             }
-            SqlE::Subquery(q) => rewrite_query(q),
-            _ => {}
         }
+        SqlE::Subquery(q) => rewrite_date_query(q),
+        _ => {}
     }
+}
 
-    fn rewrite_select_items(items: &mut [SelectItem]) {
-        for item in items {
-            match item {
-                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                    rewrite_expr(e);
+fn rewrite_date_set_expr(se: &mut sqlparser::ast::SetExpr) {
+    use sqlparser::ast::{SelectItem, SetExpr};
+    match se {
+        SetExpr::Select(sel) => {
+            for item in &mut sel.projection {
+                match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        rewrite_date_expr(e);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-    }
-
-    fn rewrite_set_expr(se: &mut SetExpr) {
-        match se {
-            SetExpr::Select(sel) => rewrite_select_items(&mut sel.projection),
-            SetExpr::Query(q) => rewrite_query(q),
-            SetExpr::SetOperation { left, right, .. } => {
-                rewrite_set_expr(left);
-                rewrite_set_expr(right);
-            }
-            _ => {}
+        SetExpr::Query(q) => rewrite_date_query(q),
+        SetExpr::SetOperation { left, right, .. } => {
+            rewrite_date_set_expr(left);
+            rewrite_date_set_expr(right);
         }
+        _ => {}
     }
+}
 
-    fn rewrite_query(q: &mut Query) {
-        for cte in q.with.iter_mut().flat_map(|w| w.cte_tables.iter_mut()) {
-            rewrite_query(&mut cte.query);
-        }
-        rewrite_set_expr(&mut q.body);
+fn rewrite_date_query(q: &mut sqlparser::ast::Query) {
+    for cte in q.with.iter_mut().flat_map(|w| w.cte_tables.iter_mut()) {
+        rewrite_date_query(&mut cte.query);
     }
+    rewrite_date_set_expr(&mut q.body);
+}
 
+fn rewrite_date_subtraction_sql(sql: &str) -> Option<String> {
     let dialect = PostgreSqlDialect {};
     let mut stmts = Parser::parse_sql(&dialect, sql).ok()?;
     let stmt = stmts.first_mut()?;
     match stmt {
-        Statement::Query(q) => rewrite_query(q),
+        Statement::Query(q) => rewrite_date_query(q),
         Statement::Explain { statement, .. } => {
             if let Statement::Query(q) = statement.as_mut() {
-                rewrite_query(q);
+                rewrite_date_query(q);
             }
         }
         _ => return None,
@@ -7781,35 +7837,38 @@ fn catalog_stats_to_df(stats: &TableStatistics, schema: &SchemaRef) -> DfStatist
         .fields()
         .iter()
         .map(|field| {
-            if let Some(col) = stats.columns.get(field.name()) {
-                let min_value = col
-                    .min_value
-                    .as_deref()
-                    .and_then(|v| parse_scalar_value(v, field.data_type()))
-                    .map_or(Precision::Absent, Precision::Exact);
-                let max_value = col
-                    .max_value
-                    .as_deref()
-                    .and_then(|v| parse_scalar_value(v, field.data_type()))
-                    .map_or(Precision::Absent, Precision::Exact);
-                DfColumnStatistics {
-                    null_count: Precision::Exact(col.null_count as usize),
-                    max_value,
-                    min_value,
-                    sum_value: Precision::Absent,
-                    distinct_count: col
-                        .distinct_count
-                        .map_or(Precision::Absent, |v| Precision::Exact(v as usize)),
-                    byte_size: Precision::Absent,
-                }
-            } else {
-                DfColumnStatistics::new_unknown()
-            }
+            stats
+                .columns
+                .get(field.name())
+                .map_or_else(DfColumnStatistics::new_unknown, |col| {
+                    let min_value = col
+                        .min_value
+                        .as_deref()
+                        .and_then(|v| parse_scalar_value(v, field.data_type()))
+                        .map_or(Precision::Absent, Precision::Exact);
+                    let max_value = col
+                        .max_value
+                        .as_deref()
+                        .and_then(|v| parse_scalar_value(v, field.data_type()))
+                        .map_or(Precision::Absent, Precision::Exact);
+                    DfColumnStatistics {
+                        null_count: usize::try_from(col.null_count)
+                            .map_or(Precision::Absent, Precision::Exact),
+                        max_value,
+                        min_value,
+                        sum_value: Precision::Absent,
+                        distinct_count: col
+                            .distinct_count
+                            .and_then(|v| usize::try_from(v).ok())
+                            .map_or(Precision::Absent, Precision::Exact),
+                        byte_size: Precision::Absent,
+                    }
+                })
         })
         .collect();
 
     DfStatistics {
-        num_rows: Precision::Exact(stats.row_count as usize),
+        num_rows: usize::try_from(stats.row_count).map_or(Precision::Absent, Precision::Exact),
         total_byte_size: Precision::Absent,
         column_statistics,
     }
@@ -7823,10 +7882,11 @@ fn file_stats_to_df(file_stats: &[FileStats], schema: &SchemaRef) -> Option<DfSt
     let mut total_bytes = 0usize;
     let mut has_rows = false;
     for fs in file_stats {
-        total_bytes = total_bytes.saturating_add(fs.size_bytes as usize);
+        total_bytes =
+            total_bytes.saturating_add(usize::try_from(fs.size_bytes).unwrap_or(usize::MAX));
         if let Some(rows) = fs.row_count {
             has_rows = true;
-            num_rows = num_rows.saturating_add(rows as usize);
+            num_rows = num_rows.saturating_add(usize::try_from(rows).unwrap_or(usize::MAX));
         }
     }
     Some(DfStatistics {
@@ -7860,11 +7920,13 @@ fn parse_scalar_value(s: &str, dt: &DataType) -> Option<ScalarValue> {
             .parse::<bool>()
             .ok()
             .map(|v| ScalarValue::Boolean(Some(v))),
-        DataType::Date32 => s.parse::<chrono::NaiveDate>().ok().map(|d| {
-            ScalarValue::Date32(Some(
-                (d - chrono::DateTime::UNIX_EPOCH.date_naive()).num_days() as i32,
-            ))
-        }),
+        DataType::Date32 => s
+            .parse::<chrono::NaiveDate>()
+            .ok()
+            .and_then(|d| {
+                i32::try_from((d - chrono::DateTime::UNIX_EPOCH.date_naive()).num_days()).ok()
+            })
+            .map(|days| ScalarValue::Date32(Some(days))),
         _ => None,
     }
 }
@@ -8171,8 +8233,14 @@ fn sqlparser_type_to_arrow(sql_type: &SqlDataType) -> Result<DataType, BoxError>
         }
         SqlDataType::Numeric(info) | SqlDataType::Decimal(info) | SqlDataType::Dec(info) => {
             let (precision, scale) = match info {
-                ExactNumberInfo::PrecisionAndScale(p, s) => (*p as u8, *s as i8),
-                ExactNumberInfo::Precision(p) => (*p as u8, 0),
+                ExactNumberInfo::PrecisionAndScale(p, s) => (
+                    u8::try_from(*p).map_err(|_| format!("Decimal precision out of range: {p}"))?,
+                    i8::try_from(*s).map_err(|_| format!("Decimal scale out of range: {s}"))?,
+                ),
+                ExactNumberInfo::Precision(p) => (
+                    u8::try_from(*p).map_err(|_| format!("Decimal precision out of range: {p}"))?,
+                    0,
+                ),
                 ExactNumberInfo::None => (38, 10),
             };
             Ok(DataType::Decimal128(precision, scale))
