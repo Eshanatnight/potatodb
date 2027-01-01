@@ -3718,6 +3718,7 @@ dependencies = [
  "sqlparser",
  "tempfile",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -3803,6 +3804,7 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
