@@ -9,7 +9,9 @@ publish = false
 arrow.workspace = true
 potatodb-engine.workspace = true
 potatodb-display.workspace = true
-potatodb-server.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+potatodb-server.workspace = true

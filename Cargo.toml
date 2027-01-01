@@ -36,10 +36,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlparser = "0.59"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-tokio-tungstenite = "0.26"
 tracing = "0.1"
 url = "2"
-uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 async-recursion = "1"
 async-trait = "0.1"
@@ -50,11 +48,9 @@ potatodb-catalog = { path = "crates/catalog" }
 potatodb-display = { path = "crates/display" }
 potatodb-engine = { path = "crates/engine" }
 potatodb-repl = { path = "crates/repl" }
-potatodb-ffi = { path = "crates/ffi" }
 potatodb-wal = { path = "crates/wal" }
 potatodb-server = { path = "crates/server" }
 potatodb-tui = { path = "crates/tui" }
-potatodb-python = { path = "crates/python" }
 potatodb-http = { path = "crates/http" }
 
 [profile.release]
