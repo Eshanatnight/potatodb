@@ -277,7 +277,6 @@ impl PyPotatoStream {
         let mut exhausted = false;
 
         let next = match self.inner.as_mut() {
-            None | Some(QueryResultStream::Message(_)) => None,
             Some(QueryResultStream::Stream(stream)) => match rt.block_on(stream.next()) {
                 Some(Ok(batch)) => Some(batches_to_python(py, std::slice::from_ref(&batch))?),
                 Some(Err(err)) => return Err(pyerr(err)),
@@ -286,7 +285,7 @@ impl PyPotatoStream {
                     None
                 }
             },
-            Some(_) => None,
+            _ => None,
         };
 
         if exhausted {
