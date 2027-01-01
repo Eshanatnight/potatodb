@@ -10,6 +10,7 @@ fn expect_records(result: QueryResult) -> Vec<arrow::record_batch::RecordBatch> 
     match result {
         QueryResult::Records(b) => b,
         QueryResult::Message(m) => panic!("expected records, got message: {m}"),
+        _ => panic!("unexpected query result variant"),
     }
 }
 
@@ -148,6 +149,7 @@ async fn in_memory_execute_readonly() {
     match db.execute_readonly("SELECT * FROM t;").await.unwrap() {
         QueryResult::Records(batches) => assert_eq!(row_count(&batches), 1),
         QueryResult::Message(m) => panic!("expected records, got: {m}"),
+        _ => panic!("unexpected query result variant"),
     }
 }
 

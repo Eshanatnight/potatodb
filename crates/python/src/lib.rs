@@ -54,12 +54,16 @@ impl PyPotatoDB {
         wal_dir: Option<String>,
     ) -> PyResult<Self> {
         let rt = Arc::new(Runtime::new().map_err(pyerr)?);
-        let s3_config = path.starts_with("s3://").then_some(S3Config {
-            endpoint: s3_endpoint,
-            region: s3_region,
-            allow_http: s3_allow_http,
-            wal_dir,
-        });
+        let s3_config = if path.starts_with("s3://") {
+            let mut cfg = S3Config::default();
+            cfg.endpoint = s3_endpoint;
+            cfg.region = s3_region;
+            cfg.allow_http = s3_allow_http;
+            cfg.wal_dir = wal_dir;
+            Some(cfg)
+        } else {
+            None
+        };
         let db = rt.block_on(PotatoDB::new(path, s3_config)).map_err(pyerr)?;
         Ok(Self { rt, db: Some(db) })
     }
@@ -273,7 +277,6 @@ impl PyPotatoStream {
         let mut exhausted = false;
 
         let next = match self.inner.as_mut() {
-            None | Some(QueryResultStream::Message(_)) => None,
             Some(QueryResultStream::Stream(stream)) => match rt.block_on(stream.next()) {
                 Some(Ok(batch)) => Some(batches_to_python(py, std::slice::from_ref(&batch))?),
                 Some(Err(err)) => return Err(pyerr(err)),
@@ -282,6 +285,7 @@ impl PyPotatoStream {
                     None
                 }
             },
+            _ => None,
         };
 
         if exhausted {
@@ -311,6 +315,7 @@ fn query_result_to_python(py: Python<'_>, result: QueryResult) -> PyResult<Py<Py
     match result {
         QueryResult::Message(msg) => msg.into_py_any(py),
         QueryResult::Records(batches) => batches_to_python(py, &batches),
+        _ => Ok(py.None()),
     }
 }
 

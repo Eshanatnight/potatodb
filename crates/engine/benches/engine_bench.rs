@@ -52,6 +52,7 @@ fn assert_records(r: QueryResult) {
             black_box(b.len());
         }
         QueryResult::Message(m) => panic!("expected records, got: {m}"),
+        _ => panic!("unexpected query result variant"),
     }
 }
 

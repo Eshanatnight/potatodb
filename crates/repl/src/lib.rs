@@ -324,6 +324,7 @@ async fn execute_and_print(db: &mut PotatoDB, sql: &str, timing: bool) {
                 print_timing(elapsed, metrics);
             }
         }
+        Ok(_) => {}
         Err(e) => {
             let elapsed = start.elapsed();
             eprintln!("ERROR: {e}");
@@ -364,6 +365,7 @@ async fn execute_file_and_print(db: &mut PotatoDB, path: &str, timing: bool) {
                 println!("{msg}");
                 println!();
             }
+            Ok(_) => {}
             Err(e) => {
                 eprintln!("ERROR: {e}");
                 eprintln!();

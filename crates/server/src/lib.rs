@@ -291,6 +291,7 @@ fn query_result_to_response(result: QueryResult) -> PgWireResult<Response> {
             let row_stream = stream::iter(data_rows);
             Ok(Response::Query(QueryResponse::new(fields, row_stream)))
         }
+        _ => Ok(Response::EmptyQuery),
     }
 }
 

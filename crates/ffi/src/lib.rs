@@ -185,6 +185,7 @@ fn query_result_to_handle(result: QueryResult) -> *mut potato_result {
                 display_cache: None,
             }))
         }
+        _ => ptr::null_mut(),
     }
 }
 
@@ -245,12 +246,12 @@ pub unsafe extern "C" fn potato_open(
         };
 
         let s3_config = if data_dir.starts_with("s3://") {
-            Some(S3Config {
-                endpoint: /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */ unsafe { cstr_to_str(s3_endpoint) }.map(String::from),
-                region: /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */ unsafe { cstr_to_str(s3_region) }.map(String::from),
-                allow_http: s3_allow_http,
-                wal_dir: /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */ unsafe { cstr_to_str(wal_dir) }.map(String::from),
-            })
+            let mut cfg = S3Config::default();
+            cfg.endpoint = /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */ unsafe { cstr_to_str(s3_endpoint) }.map(String::from);
+            cfg.region = /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */ unsafe { cstr_to_str(s3_region) }.map(String::from);
+            cfg.allow_http = s3_allow_http;
+            cfg.wal_dir = /* SAFETY: Caller guarantees non-NULL C string pointer is valid. */ unsafe { cstr_to_str(wal_dir) }.map(String::from);
+            Some(cfg)
         } else {
             None
         };
@@ -2069,6 +2070,10 @@ pub unsafe extern "C" fn potato_execute_stream(
                     rt: &raw const db.rt,
                     inner: StreamInner::Message(c_msg),
                 }))
+            }
+            Ok(_) => {
+                set_error(db, "unsupported query result stream variant".into());
+                ptr::null_mut()
             }
             Err(e) => {
                 set_error(db, e.to_string());

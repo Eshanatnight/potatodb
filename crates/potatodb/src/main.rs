@@ -71,12 +71,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let data_dir = cli.data_dir.clone();
 
     let s3_config = if data_dir.starts_with("s3://") {
-        Some(S3Config {
-            endpoint: cli.s3_endpoint,
-            region: Some(cli.s3_region),
-            allow_http: cli.s3_allow_http,
-            wal_dir: cli.wal_dir,
-        })
+        let mut cfg = S3Config::default();
+        cfg.endpoint = cli.s3_endpoint;
+        cfg.region = Some(cli.s3_region);
+        cfg.allow_http = cli.s3_allow_http;
+        cfg.wal_dir = cli.wal_dir;
+        Some(cfg)
     } else {
         None
     };
@@ -100,6 +100,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         println!("{msg}");
                         println!();
                     }
+                    Ok(_) => {}
                     Err(e) => {
                         eprintln!("ERROR: {e}");
                         eprintln!();

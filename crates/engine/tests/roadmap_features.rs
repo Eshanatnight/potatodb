@@ -18,6 +18,7 @@ async fn test_explain_option_list_normalizes() {
     {
         QueryResult::Records(batches) => assert!(!batches.is_empty()),
         QueryResult::Message(msg) => panic!("expected records, got message: {msg}"),
+        _ => panic!("unexpected query result variant"),
     }
 }
 
@@ -32,6 +33,7 @@ async fn test_checkpoint_command_executes() {
     match db.execute("CHECKPOINT;").await.unwrap() {
         QueryResult::Message(msg) => assert!(msg.contains("Checkpoint completed")),
         QueryResult::Records(_) => panic!("expected checkpoint message"),
+        _ => panic!("unexpected query result variant"),
     }
 }
 
@@ -55,6 +57,7 @@ async fn test_copy_from_reports_diagnostics() {
             assert!(msg.contains("(csv)"));
         }
         QueryResult::Records(_) => panic!("expected copy message"),
+        _ => panic!("unexpected query result variant"),
     }
 }
 
@@ -77,5 +80,6 @@ async fn test_system_status_virtual_table() {
             assert!(batches[0].num_columns() >= 6);
         }
         QueryResult::Message(msg) => panic!("expected records, got message: {msg}"),
+        _ => panic!("unexpected query result variant"),
     }
 }

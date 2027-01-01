@@ -11,6 +11,7 @@ fn expect_records(result: QueryResult) -> Vec<arrow::record_batch::RecordBatch> 
     match result {
         QueryResult::Records(b) => b,
         QueryResult::Message(m) => panic!("expected records, got message: {m}"),
+        _ => panic!("unexpected query result variant"),
     }
 }
 
@@ -18,6 +19,7 @@ fn expect_message(result: QueryResult) -> String {
     match result {
         QueryResult::Message(m) => m,
         QueryResult::Records(_) => panic!("expected message, got records"),
+        _ => panic!("unexpected query result variant"),
     }
 }
 
@@ -37,6 +39,7 @@ async fn test_create_insert_select_drop() {
     {
         QueryResult::Message(msg) => assert!(msg.contains("created"), "got: {msg}"),
         QueryResult::Records(_) => panic!("expected message"),
+        _ => panic!("unexpected query result variant"),
     }
 
     // INSERT rows
@@ -61,6 +64,7 @@ async fn test_create_insert_select_drop() {
             assert_eq!(total, 3, "expected 3 rows, got {total}");
         }
         QueryResult::Message(msg) => panic!("expected records, got: {msg}"),
+        _ => panic!("unexpected query result variant"),
     }
 
     // SELECT with WHERE
@@ -74,6 +78,7 @@ async fn test_create_insert_select_drop() {
             assert_eq!(total, 1, "expected 1 row, got {total}");
         }
         QueryResult::Message(msg) => panic!("expected records, got: {msg}"),
+        _ => panic!("unexpected query result variant"),
     }
 
     // SELECT with aggregation
@@ -87,12 +92,14 @@ async fn test_create_insert_select_drop() {
             assert_eq!(total, 1);
         }
         QueryResult::Message(msg) => panic!("expected records, got: {msg}"),
+        _ => panic!("unexpected query result variant"),
     }
 
     // DROP TABLE
     match db.execute("DROP TABLE users;").await.unwrap() {
         QueryResult::Message(msg) => assert!(msg.contains("dropped"), "got: {msg}"),
         QueryResult::Records(_) => panic!("expected message"),
+        _ => panic!("unexpected query result variant"),
     }
 
     // Table should be gone
@@ -132,6 +139,7 @@ async fn test_persistence_across_restarts() {
                 assert_eq!(total, 1, "expected 1 row after restart, got {total}");
             }
             QueryResult::Message(msg) => panic!("expected records, got: {msg}"),
+            _ => panic!("unexpected query result variant"),
         }
     }
 }
@@ -164,6 +172,7 @@ async fn test_create_index_sorts_data() {
     {
         QueryResult::Message(msg) => assert!(msg.contains("created"), "got: {msg}"),
         QueryResult::Records(_) => panic!("expected message"),
+        _ => panic!("unexpected query result variant"),
     }
 
     match db.execute("SELECT ts FROM events;").await.unwrap() {
@@ -182,6 +191,7 @@ async fn test_create_index_sorts_data() {
             assert_eq!(ts_vals, vec![100, 200, 300]);
         }
         QueryResult::Message(msg) => panic!("expected records, got: {msg}"),
+        _ => panic!("unexpected query result variant"),
     }
 
     match db
@@ -194,11 +204,13 @@ async fn test_create_index_sorts_data() {
             assert_eq!(total, 1);
         }
         QueryResult::Message(msg) => panic!("expected records, got: {msg}"),
+        _ => panic!("unexpected query result variant"),
     }
 
     match db.execute("DROP INDEX idx_events_ts;").await.unwrap() {
         QueryResult::Message(msg) => assert!(msg.contains("dropped"), "got: {msg}"),
         QueryResult::Records(_) => panic!("expected message"),
+        _ => panic!("unexpected query result variant"),
     }
 
     match db.execute("SELECT * FROM events;").await.unwrap() {
@@ -207,6 +219,7 @@ async fn test_create_index_sorts_data() {
             assert_eq!(total, 3);
         }
         QueryResult::Message(msg) => panic!("expected records, got: {msg}"),
+        _ => panic!("unexpected query result variant"),
     }
 
     db.execute("CREATE INDEX idx2 ON events (id DESC);")
@@ -259,6 +272,7 @@ async fn test_index_persists_across_restarts() {
                 assert_eq!(vals, vec![90, 50], "expected DESC sort order after restart");
             }
             QueryResult::Message(msg) => panic!("expected records, got: {msg}"),
+            _ => panic!("unexpected query result variant"),
         }
     }
 }
@@ -402,6 +416,7 @@ async fn test_explain() {
             assert!(!batches.is_empty(), "EXPLAIN should return plan rows");
         }
         QueryResult::Message(msg) => panic!("expected records from EXPLAIN, got: {msg}"),
+        _ => panic!("unexpected query result variant"),
     }
 }
 

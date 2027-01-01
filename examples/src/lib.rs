@@ -11,6 +11,7 @@ pub fn print_result(label: &str, result: &QueryResult) {
             println!("({} rows)", row_count(batches));
         }
         QueryResult::Message(msg) => println!("{msg}"),
+        _ => {}
     }
 }
 
