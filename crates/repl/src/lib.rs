@@ -157,6 +157,85 @@ impl From<std::io::Error> for Error {
 /// `;` is encountered, at which point the full statement is executed.
 /// History is saved to `~/.potatodb_history`.
 ///
+enum ReplCommand {
+    Break,
+    Handled,
+    Sql,
+}
+
+async fn handle_repl_command(
+    db: &mut PotatoDB,
+    rl: &mut Editor<ReplHelper, DefaultHistory>,
+    trimmed: &str,
+    show_timing: &mut bool,
+) -> ReplCommand {
+    match trimmed {
+        "\\q" | "quit" | "exit" => return ReplCommand::Break,
+        "\\timing" => {
+            *show_timing = !*show_timing;
+            println!("Timing is {}.", if *show_timing { "on" } else { "off" });
+        }
+        "\\dt" => {
+            execute_and_print(
+                db,
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name",
+                *show_timing,
+            )
+            .await;
+        }
+        "\\di" => print_indexes(db),
+        "\\dv" => print_views(db),
+        s if s.starts_with("\\backup ") => {
+            let path = s[8..].trim();
+            match db.backup(path).await {
+                Ok(()) => println!("Backup created at {path}\n"),
+                Err(e) => eprintln!("ERROR: {e}"),
+            }
+        }
+        s if s.starts_with("\\restore ") => {
+            let path = s[9..].trim();
+            match db.restore(path).await {
+                Ok(()) => println!("Restore completed from {path}\n"),
+                Err(e) => eprintln!("ERROR: {e}"),
+            }
+            if let Some(helper) = rl.helper_mut() {
+                helper.words = completion_words(db);
+            }
+        }
+        s if s.starts_with("\\d ") => {
+            let table = s[3..].trim();
+            execute_and_print(db, &format!("DESCRIBE {table}"), *show_timing).await;
+        }
+        s if s.starts_with("\\i ") || s.starts_with(".source ") => {
+            let path = s
+                .strip_prefix("\\i ")
+                .or_else(|| s.strip_prefix(".source "))
+                .map_or("", str::trim);
+            execute_file_and_print(db, path, *show_timing).await;
+            if let Some(helper) = rl.helper_mut() {
+                helper.words = completion_words(db);
+            }
+        }
+        s if s.starts_with(".import ") => {
+            if let Some(sql) = parse_io_command(s, true) {
+                execute_and_print(db, &sql, *show_timing).await;
+            } else {
+                eprintln!("Usage: .import <csv|json|parquet> <table> <path>");
+            }
+        }
+        s if s.starts_with(".export ") => {
+            if let Some(sql) = parse_io_command(s, false) {
+                execute_and_print(db, &sql, *show_timing).await;
+            } else {
+                eprintln!("Usage: .export <csv|json|parquet> <table> <path>");
+            }
+        }
+        "" => {}
+        _ => return ReplCommand::Sql,
+    }
+    ReplCommand::Handled
+}
+
 /// # Errors
 ///
 /// Returns an error if readline initialization or history I/O fails.
@@ -185,83 +264,10 @@ pub async fn run(db: &mut PotatoDB) -> Result<(), Error> {
                 let trimmed = line.trim();
 
                 if buffer.is_empty() {
-                    match trimmed {
-                        "\\q" | "quit" | "exit" => {
-                            break;
-                        }
-                        "\\timing" => {
-                            show_timing = !show_timing;
-                            println!("Timing is {}.", if show_timing { "on" } else { "off" });
-                            continue;
-                        }
-                        "\\dt" => {
-                            execute_and_print(db, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name", show_timing).await;
-                            continue;
-                        }
-                        "\\di" => {
-                            print_indexes(db);
-                            continue;
-                        }
-                        "\\dv" => {
-                            print_views(db);
-                            continue;
-                        }
-                        s if s.starts_with("\\backup ") => {
-                            let path = s[8..].trim();
-                            match db.backup(path).await {
-                                Ok(()) => println!("Backup created at {path}\n"),
-                                Err(e) => eprintln!("ERROR: {e}"),
-                            }
-                            continue;
-                        }
-                        s if s.starts_with("\\restore ") => {
-                            let path = s[9..].trim();
-                            match db.restore(path).await {
-                                Ok(()) => println!("Restore completed from {path}\n"),
-                                Err(e) => eprintln!("ERROR: {e}"),
-                            }
-                            if let Some(helper) = rl.helper_mut() {
-                                helper.words = completion_words(db);
-                            }
-                            continue;
-                        }
-                        s if s.starts_with("\\d ") => {
-                            let table = s[3..].trim();
-                            execute_and_print(db, &format!("DESCRIBE {table}"), show_timing).await;
-                            continue;
-                        }
-                        s if s.starts_with("\\i ") || s.starts_with(".source ") => {
-                            let path = if let Some(stripped) = s.strip_prefix("\\i ") {
-                                stripped.trim()
-                            } else if let Some(stripped) = s.strip_prefix(".source ") {
-                                stripped.trim()
-                            } else {
-                                unreachable!()
-                            };
-                            execute_file_and_print(db, path, show_timing).await;
-                            if let Some(helper) = rl.helper_mut() {
-                                helper.words = completion_words(db);
-                            }
-                            continue;
-                        }
-                        s if s.starts_with(".import ") => {
-                            if let Some(sql) = parse_io_command(s, true) {
-                                execute_and_print(db, &sql, show_timing).await;
-                            } else {
-                                eprintln!("Usage: .import <csv|json|parquet> <table> <path>");
-                            }
-                            continue;
-                        }
-                        s if s.starts_with(".export ") => {
-                            if let Some(sql) = parse_io_command(s, false) {
-                                execute_and_print(db, &sql, show_timing).await;
-                            } else {
-                                eprintln!("Usage: .export <csv|json|parquet> <table> <path>");
-                            }
-                            continue;
-                        }
-                        "" => continue,
-                        _ => {}
+                    match handle_repl_command(db, &mut rl, trimmed, &mut show_timing).await {
+                        ReplCommand::Break => break,
+                        ReplCommand::Handled => continue,
+                        ReplCommand::Sql => {}
                     }
                 }
 
