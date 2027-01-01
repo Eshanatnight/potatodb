@@ -16,6 +16,7 @@ use crate::completion::{
 use crate::connection::{ConnectionConfig, ConnectionMode};
 use crate::error::Error;
 use crate::export::{ExportFormat, format_export, replace_extension};
+use crate::fonts::install_fonts;
 use crate::history::{History, HistoryStep};
 use crate::recent::{RecentDatabases, display_name, display_subtitle};
 use crate::results::{CellKind, QueryResults, classify_cell};
@@ -226,6 +227,7 @@ impl PotatoApp {
         theme_choice: ThemeChoice,
     ) -> Result<Self, Error> {
         let palette = Palette::from_choice(theme_choice);
+        install_fonts(&cc.egui_ctx);
         apply_palette(&cc.egui_ctx, palette);
 
         let worker = DbHandle::spawn(cc.egui_ctx.clone())?;
@@ -823,23 +825,21 @@ impl PotatoApp {
                         ui.add_space(MAC_TRAFFIC_LIGHT_PAD);
                     }
 
-                    // Minimal `pdb` badge (solid rounded pill in dark, clean wordmark in light).
+                    // Minimal `pdb` badge (compact centered pill in dark, clean wordmark in light).
                     if p.is_light {
-                        ui.label(RichText::new("pdb").color(p.accent1).strong().size(14.5));
+                        ui.label(RichText::new("pdb").color(p.accent1).strong().size(14.0));
                     } else {
-                        Frame::NONE
-                            .fill(p.accent2)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("pdb")
-                                        .color(p.crust)
-                                        .strong()
-                                        .monospace()
-                                        .size(12.5),
-                                );
-                            });
+                        let (badge_rect, _) =
+                            ui.allocate_exact_size(vec2(38.0, 22.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(badge_rect, CornerRadius::same(5), p.accent2);
+                        ui.painter().text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "pdb",
+                            FontId::monospace(12.0),
+                            p.crust,
+                        );
                     }
 
                     ui.add_space(6.0);

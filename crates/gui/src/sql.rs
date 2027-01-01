@@ -234,9 +234,23 @@ pub fn tokenize_sql(text: &str) -> Vec<(TokenKind, &str)> {
             };
             tokens.push((kind, word));
         } else {
-            // Advance by a full UTF-8 character so slicing never splits a code point.
-            let ch_len = text[pos..].chars().next().map_or(1, char::len_utf8);
-            pos += ch_len;
+            // Keep consecutive punctuation characters in one section so `harfrust`
+            // shapes multi-character SQL ligatures (`<=`, `>=`, `!=`, `<>`, `->`, `::`, `=>`).
+            while pos < len {
+                let c = bytes[pos];
+                if c == b'\''
+                    || c.is_ascii_whitespace()
+                    || c.is_ascii_alphanumeric()
+                    || c == b'_'
+                    || (c == b'-' && pos + 1 < len && bytes[pos + 1] == b'-')
+                    || (c == b'/' && pos + 1 < len && bytes[pos + 1] == b'*')
+                    || (c == b'-' && pos + 1 < len && bytes[pos + 1].is_ascii_digit())
+                {
+                    break;
+                }
+                let ch_len = text[pos..].chars().next().map_or(1, char::len_utf8);
+                pos += ch_len;
+            }
             tokens.push((TokenKind::Punctuation, &text[start..pos]));
         }
     }
@@ -377,6 +391,20 @@ mod tests {
         assert!(tokens.contains(&(TokenKind::Number, "-3.5")));
         assert!(tokens.contains(&(TokenKind::Comment, "-- note")));
         assert!(tokens.contains(&(TokenKind::Comment, "/* block */")));
+    }
+
+    #[test]
+    fn tokenize_preserves_multi_char_operators_for_ligatures() {
+        let sql = "a != b AND c <= 1 AND d >= 2 AND e <> f AND g->>'k' AND h::int";
+        let tokens = tokenize_sql(sql);
+        let reconstructed: String = tokens.iter().map(|(_, s)| *s).collect();
+        assert_eq!(reconstructed, sql);
+        for op in ["!=", "<=", ">=", "<>", "->>", "::"] {
+            assert!(
+                tokens.contains(&(TokenKind::Punctuation, op)),
+                "expected contiguous punctuation token {op:?}, got {tokens:?}"
+            );
+        }
     }
 
     #[test]

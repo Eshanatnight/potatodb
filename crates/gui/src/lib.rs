@@ -9,6 +9,7 @@ mod completion;
 mod connection;
 mod error;
 mod export;
+mod fonts;
 mod history;
 mod recent;
 mod results;
