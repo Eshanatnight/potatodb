@@ -73,8 +73,8 @@ impl From<std::io::Error> for Error {
 /// # Errors
 ///
 /// Returns an error if binding to the address or serving fails.
-pub async fn start_http(db: Arc<RwLock<PotatoDB>>, bind_addr: &str) -> Result<(), Error> {
-    let app = build_router(db);
+pub async fn start_http(db: PotatoDB, bind_addr: &str) -> Result<(), Error> {
+    let app = build_router(Arc::new(RwLock::new(db)));
     let listener = TcpListener::bind(bind_addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
