@@ -16,6 +16,7 @@ futures.workspace = true
 object_store.workspace = true
 parquet.workspace = true
 sqlparser.workspace = true
+tokio.workspace = true
 url.workspace = true
 serde_json.workspace = true
 
@@ -24,7 +25,6 @@ arrow.workspace = true
 criterion = { version = "0.8.2", features = ["html_reports"] }
 potatodb-wal.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
 hyper = { version = "0.14", features = ["full"] }
 
 [[bench]]
