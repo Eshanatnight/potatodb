@@ -493,6 +493,125 @@ fn char_to_byte(text: &str, char_idx: usize) -> usize {
         .map_or(text.len(), |(b, _)| b)
 }
 
+/// Toggles `-- ` line comments across the lines spanned by `selection_chars` (or the cursor line).
+///
+/// Returns `(updated_sql, new_cursor_char)`.
+#[must_use]
+pub fn toggle_line_comments(
+    sql: &str,
+    cursor_char: usize,
+    selection_chars: Option<(usize, usize)>,
+) -> (String, usize) {
+    if sql.is_empty() {
+        return ("-- ".to_string(), 3);
+    }
+    let (sel_start, sel_end) = selection_chars.map_or((cursor_char, cursor_char), |(a, b)| {
+        if a <= b { (a, b) } else { (b, a) }
+    });
+    let start_byte = char_to_byte(sql, sel_start);
+    let end_byte = char_to_byte(sql, sel_end);
+
+    let line_start = sql[..start_byte].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = sql[end_byte..]
+        .find('\n')
+        .map_or(sql.len(), |i| end_byte + i);
+
+    let block = &sql[line_start..line_end];
+    let lines: Vec<&str> = block.split('\n').collect();
+    let all_commented = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.trim_start().starts_with("--"));
+
+    let updated_lines: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            if all_commented {
+                line.find("--").map_or_else(
+                    || (*line).to_string(),
+                    |pos| {
+                        let after = &line[pos + 2..];
+                        let rest = after.strip_prefix(' ').unwrap_or(after);
+                        format!("{}{rest}", &line[..pos])
+                    },
+                )
+            } else {
+                format!("-- {line}")
+            }
+        })
+        .collect();
+
+    let mut out = String::with_capacity(sql.len() + updated_lines.len() * 3);
+    out.push_str(&sql[..line_start]);
+    let joined = updated_lines.join("\n");
+    out.push_str(&joined);
+    out.push_str(&sql[line_end..]);
+    let new_cursor = out[..line_start + joined.len()].chars().count();
+    (out, new_cursor)
+}
+
+/// Applies lightweight formatting: uppercases SQL keywords and breaks major clauses onto lines.
+#[must_use]
+pub fn format_sql(sql: &str) -> String {
+    const CLAUSE_BREAKS: &[&str] = &[
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INNER", "LEFT",
+        "RIGHT", "CROSS", "VALUES", "SET",
+    ];
+
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut prev_newline = true;
+    let mut prev_space = true;
+    let mut pending_word = String::new();
+
+    for (kind, slice) in tokenize_sql(sql) {
+        match kind {
+            TokenKind::Whitespace => {
+                if !prev_space && !prev_newline {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            TokenKind::Keyword => {
+                let upper = slice.to_ascii_uppercase();
+                let should_break = !prev_newline
+                    && CLAUSE_BREAKS.contains(&upper.as_str())
+                    && !matches!(pending_word.as_str(), "ORDER" | "GROUP");
+                if should_break {
+                    if out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&upper);
+                pending_word = upper;
+                prev_newline = false;
+                prev_space = false;
+            }
+            TokenKind::Comment => {
+                out.push_str(slice);
+                if slice.starts_with("--") {
+                    out.push('\n');
+                    prev_newline = true;
+                    prev_space = true;
+                } else {
+                    prev_newline = false;
+                    prev_space = false;
+                }
+                pending_word.clear();
+            }
+            _ => {
+                out.push_str(slice);
+                prev_newline = slice.ends_with('\n');
+                prev_space = prev_newline;
+                if !matches!(kind, TokenKind::Punctuation) {
+                    pending_word.clear();
+                }
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +685,19 @@ mod tests {
         assert_eq!(sql_to_execute(sql, 0, Some((19, 10))), Some("SELECT 2;"));
         assert_eq!(sql_to_execute(sql, 12, Some((5, 5))), Some("SELECT 2;"));
         assert_eq!(sql_to_execute("   -- only comment", 0, None), None);
+    }
+
+    #[test]
+    fn toggle_comments_and_format_sql() {
+        let (commented, _) = toggle_line_comments("SELECT 1\nFROM t;", 0, Some((0, 14)));
+        assert_eq!(commented, "-- SELECT 1\n-- FROM t;");
+        let (uncommented, _) = toggle_line_comments(&commented, 0, Some((0, commented.len())));
+        assert_eq!(uncommented, "SELECT 1\nFROM t;");
+
+        let formatted = format_sql("select id, name from users where id > 1 order by id limit 10;");
+        assert_eq!(
+            formatted,
+            "SELECT id, name\nFROM users\nWHERE id > 1\nORDER BY id\nLIMIT 10;"
+        );
     }
 }

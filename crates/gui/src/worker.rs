@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{Array, StringArray};
 use arrow::record_batch::RecordBatch;
-use potatodb_engine::{PotatoDB, QueryLogEntry, QueryResult};
+use potatodb_engine::{ErrorPolicy, PotatoDB, QueryLogEntry, QueryResult};
 
 use crate::connection::ConnectionConfig;
 use crate::error::Error;
@@ -30,6 +30,8 @@ pub enum DbCommand {
     },
     /// Fetches column names and types for `table_name`.
     LoadSchema(String),
+    /// Executes all statements in a `.sql` file on disk.
+    ExecuteFile { path: String, tab_id: Option<usize> },
     /// Enables or disables detailed query I/O timing output.
     SetTiming(bool),
     /// Fetches the engine's in-memory recent query log.
@@ -137,6 +139,7 @@ impl WorkerState {
                 tab_id,
             } => self.preview_table(&name, limit, tab_id).await,
             DbCommand::LoadSchema(name) => self.load_schema(&name).await,
+            DbCommand::ExecuteFile { path, tab_id } => self.execute_file(&path, tab_id).await,
             DbCommand::SetTiming(enabled) => {
                 self.show_timing = enabled;
             }
@@ -205,6 +208,70 @@ impl WorkerState {
             toast: None,
             tables: None,
             clear_schema_cache: false,
+        });
+    }
+
+    async fn execute_file(&mut self, path: &str, tab_id: Option<usize>) {
+        let start = Instant::now();
+        let Some(db) = self.db.as_mut() else {
+            self.emit_no_db_error(start, tab_id);
+            return;
+        };
+        let (results, status, toast) = match db.execute_file(path, ErrorPolicy::StopOnError).await {
+            Ok(outcomes) => {
+                let total = outcomes.len();
+                let mut ok_count = 0usize;
+                let mut err_msg = None;
+                let mut last_records = None;
+                for (stmt, res) in outcomes {
+                    match res {
+                        Ok(QueryResult::Records(batches)) => {
+                            ok_count += 1;
+                            last_records = Some(batches);
+                        }
+                        Ok(_) => ok_count += 1,
+                        Err(err) => {
+                            err_msg = Some(format!("Failed on `{stmt}`: {err}"));
+                            break;
+                        }
+                    }
+                }
+                err_msg.map_or_else(
+                    || {
+                        let msg = format!("Executed {ok_count}/{total} statements");
+                        let res = last_records.map_or_else(
+                            || QueryResults::from_message(msg.clone()),
+                            |batches| {
+                                QueryResults::from_batches(&batches).with_title(path.to_string())
+                            },
+                        );
+                        (res, msg.clone(), Some(msg))
+                    },
+                    |err| {
+                        (
+                            QueryResults::from_error(&err),
+                            format!("Script failed ({ok_count}/{total})"),
+                            None,
+                        )
+                    },
+                )
+            }
+            Err(err) => (
+                QueryResults::from_error(&err.to_string()),
+                "Script failed".to_string(),
+                None,
+            ),
+        };
+        let elapsed = format_timing(self.show_timing, db, start.elapsed());
+        let tables = Some(fetch_tables(db).await);
+        self.emit(DbEvent::QueryFinished {
+            tab_id,
+            results: Box::new(results),
+            status,
+            elapsed,
+            toast,
+            tables,
+            clear_schema_cache: true,
         });
     }
 
