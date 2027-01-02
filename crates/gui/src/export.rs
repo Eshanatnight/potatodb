@@ -93,7 +93,7 @@ pub fn export_csv(results: &QueryResults) -> String {
         .collect::<Vec<_>>()
         .join(",");
     out.push('\n');
-    for row in &results.rows {
+    for row in results.iter_rows() {
         let line: Vec<String> = row.iter().map(|c| escape_csv_field(c)).collect();
         out.push_str(&line.join(","));
         out.push('\n');
@@ -113,8 +113,7 @@ fn escape_csv_field(field: &str) -> String {
 #[must_use]
 pub fn export_json(results: &QueryResults) -> String {
     let objects: Vec<serde_json::Value> = results
-        .rows
-        .iter()
+        .iter_rows()
         .map(|row| {
             let mut map = serde_json::Map::with_capacity(results.headers.len());
             for (header, value) in results.headers.iter().zip(row.iter()) {
@@ -132,7 +131,7 @@ pub fn export_sql(results: &QueryResults, table: &str) -> String {
     let mut out = String::new();
     let escaped_table = table.replace('"', "\"\"");
     let cols = results.headers.join(", ");
-    for row in &results.rows {
+    for row in results.iter_rows() {
         let vals: Vec<String> = row
             .iter()
             .map(|v| {
@@ -201,5 +200,27 @@ mod tests {
         assert_eq!(replace_extension("out.csv", ExportFormat::Json), "out.json");
         assert_eq!(replace_extension("out", ExportFormat::Sql), "out.sql");
         assert_eq!(replace_extension("", ExportFormat::Csv), "results.csv");
+    }
+
+    #[test]
+    fn exports_respect_active_sort_order() {
+        let mut results = sample_results();
+        results.toggle_sort(0); // ascending
+        results.toggle_sort(0); // descending
+
+        let csv = export_csv(&results);
+        assert!(
+            csv.starts_with("id,name,note\n2,NULL,plain\n1,"),
+            "unexpected sorted csv: {csv}"
+        );
+
+        let json = export_json(&results);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json output");
+        assert_eq!(parsed[0]["id"], "2");
+        assert_eq!(parsed[1]["id"], "1");
+
+        let sql = export_sql(&results, "items");
+        let first_line = sql.lines().next().expect("at least one insert line");
+        assert!(first_line.contains("VALUES ('2', NULL, 'plain');"));
     }
 }

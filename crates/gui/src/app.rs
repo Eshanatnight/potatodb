@@ -19,7 +19,7 @@ use crate::export::{ExportFormat, format_export, replace_extension};
 use crate::fonts::install_fonts;
 use crate::history::{History, HistoryStep};
 use crate::recent::{RecentDatabases, display_name, display_subtitle};
-use crate::results::{CellKind, QueryResults, classify_cell};
+use crate::results::{CellKind, QueryResults, SortDirection, classify_cell};
 use crate::settings::{
     LayoutOrder, MAX_FONT_SIZE, MAX_PREVIEW_LIMIT, MIN_FONT_SIZE, MIN_PREVIEW_LIMIT, SettingsStore,
 };
@@ -324,7 +324,7 @@ impl PotatoApp {
                     clear_schema_cache,
                 } => {
                     self.handle_query_finished(
-                        results,
+                        *results,
                         status,
                         elapsed,
                         toast,
@@ -1404,6 +1404,8 @@ impl PotatoApp {
         let visible_widths = &self.results.column_char_widths[h_skip..];
         let visible_numeric = &self.results.numeric_columns[h_skip..];
 
+        let active_sort = self.results.sort();
+        let mut clicked_col = None;
         let mut clicked_row = None;
         let scroll_row = if self.pending.scroll_to_selected_row {
             self.pending.scroll_to_selected_row = false;
@@ -1439,8 +1441,25 @@ impl PotatoApp {
                 builder
                     .header(HEADER_HEIGHT, |mut header| {
                         for (col_idx, col_name) in visible_headers.iter().enumerate() {
+                            let abs_col = h_skip + col_idx;
                             let is_num = visible_numeric.get(col_idx).copied().unwrap_or(false);
-                            header.col(|ui| draw_header_cell(ui, col_name, is_num, p));
+                            let sort_dir = active_sort
+                                .filter(|s| s.column == abs_col)
+                                .map(|s| s.direction);
+                            let (_, header_resp) = header
+                                .col(|ui| draw_header_cell(ui, col_name, is_num, sort_dir, p));
+                            let tooltip = match sort_dir {
+                                None => "Click to sort ascending",
+                                Some(SortDirection::Ascending) => "Click to sort descending",
+                                Some(SortDirection::Descending) => "Click to clear sort",
+                            };
+                            if header_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tooltip)
+                                .clicked()
+                            {
+                                clicked_col = Some(abs_col);
+                            }
                         }
                     })
                     .body(|body| {
@@ -1448,7 +1467,7 @@ impl PotatoApp {
                             let row_idx = row.index();
                             let is_selected = self.selected_row == Some(row_idx);
 
-                            if let Some(data_row) = self.results.rows.get(row_idx) {
+                            if let Some(data_row) = self.results.row(row_idx) {
                                 for (col_idx, val) in data_row.iter().skip(h_skip).enumerate() {
                                     let is_num =
                                         visible_numeric.get(col_idx).copied().unwrap_or(false);
@@ -1485,7 +1504,17 @@ impl PotatoApp {
                     });
             });
 
-        if let Some(idx) = clicked_row {
+        if let Some(col) = clicked_col {
+            let selected_raw = self
+                .selected_row
+                .and_then(|idx| self.results.raw_row_index(idx));
+            self.results.toggle_sort(col);
+            if let Some(raw_idx) = selected_raw {
+                self.selected_row = self.results.display_row_index(raw_idx);
+                self.pending.scroll_to_selected_row = self.selected_row.is_some();
+            }
+            self.focus = Focus::Results;
+        } else if let Some(idx) = clicked_row {
             self.selected_row = Some(idx);
             self.focus = Focus::Results;
         }
@@ -2150,27 +2179,65 @@ fn draw_s3_fields(ui: &mut egui::Ui, dialog: &mut OpenDbDialog, p: Palette) {
         });
 }
 
-fn draw_header_cell(ui: &mut egui::Ui, col_name: &str, is_num: bool, p: Palette) {
+fn draw_header_cell(
+    ui: &mut egui::Ui,
+    col_name: &str,
+    is_num: bool,
+    sort_dir: Option<SortDirection>,
+    p: Palette,
+) {
     let rect = ui.max_rect();
-    if p.is_light {
+    let hovered = ui.rect_contains_pointer(rect);
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, p.surface0.gamma_multiply(0.6));
+    } else if p.is_light {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, p.mantle);
     }
-    ui.painter()
-        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.border));
-    let layout = if is_num {
-        Layout::right_to_left(Align::Center)
+    let border_color = if sort_dir.is_some() {
+        p.accent1
     } else {
-        Layout::left_to_right(Align::Center)
+        p.border
     };
-    ui.with_layout(layout, |ui| {
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new(col_name)
-                .color(p.subtext0)
-                .monospace()
-                .size(11.5),
-        );
-    });
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        Stroke::new(1.0, border_color),
+    );
+    let label_color = if sort_dir.is_some() || hovered {
+        p.text
+    } else {
+        p.subtext0
+    };
+    let name_text = RichText::new(col_name)
+        .color(label_color)
+        .monospace()
+        .size(11.5);
+    let name_text = if sort_dir.is_some() {
+        name_text.strong()
+    } else {
+        name_text
+    };
+
+    if is_num {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(12.0);
+            if let Some(dir) = sort_dir {
+                ui.label(RichText::new(dir.indicator()).color(p.accent1).size(10.0));
+                ui.add_space(4.0);
+            }
+            ui.label(name_text);
+        });
+    } else {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.add_space(12.0);
+            ui.label(name_text);
+            if let Some(dir) = sort_dir {
+                ui.add_space(4.0);
+                ui.label(RichText::new(dir.indicator()).color(p.accent1).size(10.0));
+            }
+        });
+    }
 }
 
 fn draw_recent_databases(ui: &mut egui::Ui, entries: &[String], p: Palette) -> Option<String> {

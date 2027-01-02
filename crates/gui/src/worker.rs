@@ -42,7 +42,7 @@ pub enum DbEvent {
     OpenFailed { data_url: String, error: String },
     /// A query finished.
     QueryFinished {
-        results: QueryResults,
+        results: Box<QueryResults>,
         status: String,
         elapsed: String,
         toast: Option<String>,
@@ -178,7 +178,9 @@ impl WorkerState {
 
     fn emit_no_db_error(&self, start: Instant) {
         self.emit(DbEvent::QueryFinished {
-            results: QueryResults::from_error("No database open. Click Open (Ctrl+O)."),
+            results: Box::new(QueryResults::from_error(
+                "No database open. Click Open (Ctrl+O).",
+            )),
             status: "No database".to_string(),
             elapsed: format_elapsed(start.elapsed()),
             toast: None,
@@ -234,7 +236,7 @@ impl WorkerState {
         };
 
         self.emit(DbEvent::QueryFinished {
-            results,
+            results: Box::new(results),
             status,
             elapsed,
             toast,
