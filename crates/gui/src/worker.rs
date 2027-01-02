@@ -6,7 +6,11 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{Array, StringArray};
 use arrow::record_batch::RecordBatch;
-use potatodb_engine::{ErrorPolicy, PotatoDB, QueryLogEntry, QueryResult};
+use futures::StreamExt as _;
+use potatodb_engine::{ErrorPolicy, PotatoDB, QueryLogEntry, QueryResult, QueryResultStream};
+
+/// Maximum rows materialized into the GUI from arbitrary streaming queries.
+pub const MAX_STREAM_ROWS: usize = 5_000;
 
 use crate::connection::ConnectionConfig;
 use crate::error::Error;
@@ -22,10 +26,11 @@ pub enum DbCommand {
     },
     /// Executes a SQL statement, optionally tagging the result for a specific tab.
     Execute { sql: String, tab_id: Option<usize> },
-    /// Loads schema (if needed) and runs `SELECT * FROM "<table>" LIMIT <limit>`.
+    /// Loads schema (if needed) and runs a paginated `SELECT * FROM "<table>" LIMIT/OFFSET`.
     PreviewTable {
         name: String,
         limit: usize,
+        offset: usize,
         tab_id: Option<usize>,
     },
     /// Fetches column names and types for `table_name`.
@@ -57,6 +62,7 @@ pub enum DbEvent {
         toast: Option<String>,
         tables: Option<Vec<String>>,
         clear_schema_cache: bool,
+        preview_context: Option<(String, usize, bool)>,
     },
     /// Schema columns loaded for a table.
     SchemaLoaded {
@@ -132,12 +138,15 @@ impl WorkerState {
                 config,
                 preview_limit,
             } => self.open_database(config, preview_limit).await,
-            DbCommand::Execute { sql, tab_id } => self.execute_sql(&sql, true, tab_id, None).await,
+            DbCommand::Execute { sql, tab_id } => {
+                self.execute_sql(&sql, true, tab_id, None, None).await;
+            }
             DbCommand::PreviewTable {
                 name,
                 limit,
+                offset,
                 tab_id,
-            } => self.preview_table(&name, limit, tab_id).await,
+            } => self.preview_table(&name, limit, offset, tab_id).await,
             DbCommand::LoadSchema(name) => self.load_schema(&name).await,
             DbCommand::ExecuteFile { path, tab_id } => self.execute_file(&path, tab_id).await,
             DbCommand::SetTiming(enabled) => {
@@ -165,7 +174,8 @@ impl WorkerState {
                     tables,
                 });
                 if let Some(first_table) = first {
-                    self.preview_table(&first_table, preview_limit, None).await;
+                    self.preview_table(&first_table, preview_limit, 0, None)
+                        .await;
                 }
             }
             Err(err) => {
@@ -177,12 +187,30 @@ impl WorkerState {
         }
     }
 
-    async fn preview_table(&mut self, name: &str, limit: usize, tab_id: Option<usize>) {
+    async fn preview_table(
+        &mut self,
+        name: &str,
+        limit: usize,
+        offset: usize,
+        tab_id: Option<usize>,
+    ) {
         self.load_schema(name).await;
         let escaped = name.replace('"', "\"\"");
-        let sql = format!("SELECT * FROM \"{escaped}\" LIMIT {}", limit.max(1));
-        self.execute_sql(&sql, false, tab_id, Some(name.to_string()))
-            .await;
+        let page_size = limit.max(1);
+        let page_idx = offset / page_size;
+        // Fetch one extra row to detect whether another page exists without a COUNT(*) scan.
+        let sql = format!(
+            "SELECT * FROM \"{escaped}\" LIMIT {} OFFSET {offset}",
+            page_size + 1
+        );
+        self.execute_sql(
+            &sql,
+            false,
+            tab_id,
+            Some(name.to_string()),
+            Some((name.to_string(), page_idx, page_size)),
+        )
+        .await;
     }
 
     async fn load_schema(&mut self, table_name: &str) {
@@ -208,6 +236,7 @@ impl WorkerState {
             toast: None,
             tables: None,
             clear_schema_cache: false,
+            preview_context: None,
         });
     }
 
@@ -272,6 +301,7 @@ impl WorkerState {
             toast,
             tables,
             clear_schema_cache: true,
+            preview_context: None,
         });
     }
 
@@ -281,6 +311,7 @@ impl WorkerState {
         refresh_tables: bool,
         tab_id: Option<usize>,
         title_override: Option<String>,
+        preview_page_info: Option<(String, usize, usize)>,
     ) {
         let start = Instant::now();
         let Some(db) = self.db.as_mut() else {
@@ -290,35 +321,63 @@ impl WorkerState {
 
         let result_title = title_override.unwrap_or_else(|| derive_result_title(sql));
         let clear_schema_cache = is_schema_mutating_sql(sql);
-        let (results, status, elapsed, toast) = match db.execute(sql).await {
-            Ok(QueryResult::Records(batches)) => {
-                let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                let res = QueryResults::from_batches(&batches).with_title(result_title);
+        let row_cap = preview_page_info
+            .as_ref()
+            .map_or(MAX_STREAM_ROWS, |(_, _, page_size)| *page_size);
+
+        let stream_res = if should_use_stream(sql) {
+            Some(db.execute_stream(sql).await)
+        } else {
+            None
+        };
+
+        let (results, status, elapsed, toast, has_more) = match stream_res {
+            Some(Ok(QueryResultStream::Stream(stream))) => {
+                let (res, status, toast, truncated) = collect_stream_batches(
+                    stream,
+                    row_cap,
+                    result_title,
+                    preview_page_info.is_none(),
+                )
+                .await;
                 let elapsed = format_timing(self.show_timing, db, start.elapsed());
-                (res, format!("{count} rows"), elapsed, None)
+                (res, status, elapsed, toast, truncated)
             }
-            Ok(QueryResult::Message(msg)) => {
+            Some(Ok(QueryResultStream::Message(msg))) => {
                 let elapsed = format_timing(self.show_timing, db, start.elapsed());
-                let res = QueryResults::from_message(msg.clone());
-                (res, msg.clone(), elapsed, Some(msg))
+                (
+                    QueryResults::from_message(msg.clone()),
+                    msg.clone(),
+                    elapsed,
+                    Some(msg),
+                    false,
+                )
             }
-            Ok(_) => {
+            Some(Ok(_)) => {
                 let elapsed = format_timing(self.show_timing, db, start.elapsed());
                 (
                     QueryResults::from_message("OK".to_string()),
                     "OK".to_string(),
                     elapsed,
                     None,
+                    false,
                 )
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 let elapsed = format_timing(self.show_timing, db, start.elapsed());
                 (
                     QueryResults::from_error(&err.to_string()),
                     "Query failed".to_string(),
                     elapsed,
                     None,
+                    false,
                 )
+            }
+            None => {
+                let outcome = db.execute(sql).await;
+                let elapsed = format_timing(self.show_timing, db, start.elapsed());
+                let (res, status, toast) = map_query_result(outcome, result_title);
+                (res, status, elapsed, toast, false)
             }
         };
 
@@ -327,6 +386,7 @@ impl WorkerState {
         } else {
             None
         };
+        let preview_context = preview_page_info.map(|(name, page, _)| (name, page, has_more));
 
         self.emit(DbEvent::QueryFinished {
             tab_id,
@@ -336,6 +396,7 @@ impl WorkerState {
             toast,
             tables,
             clear_schema_cache,
+            preview_context,
         });
     }
 }
@@ -425,9 +486,95 @@ async fn fetch_schema(db: &mut PotatoDB, table_name: &str) -> Option<Vec<(String
     Some(cols)
 }
 
+fn map_query_result(
+    outcome: Result<QueryResult, potatodb_engine::Error>,
+    result_title: String,
+) -> (QueryResults, String, Option<String>) {
+    match outcome {
+        Ok(QueryResult::Records(batches)) => {
+            let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            let res = QueryResults::from_batches(&batches).with_title(result_title);
+            (res, format!("{count} rows"), None)
+        }
+        Ok(QueryResult::Message(msg)) => {
+            let res = QueryResults::from_message(msg.clone());
+            (res, msg.clone(), Some(msg))
+        }
+        Ok(_) => (
+            QueryResults::from_message("OK".to_string()),
+            "OK".to_string(),
+            None,
+        ),
+        Err(err) => (
+            QueryResults::from_error(&err.to_string()),
+            "Query failed".to_string(),
+            None,
+        ),
+    }
+}
+
 fn is_schema_mutating_sql(sql: &str) -> bool {
     let first = sql.split_whitespace().next().map(str::to_ascii_uppercase);
     matches!(first.as_deref(), Some("CREATE" | "DROP" | "ALTER"))
+}
+
+async fn collect_stream_batches<E: std::fmt::Display>(
+    mut stream: impl futures::Stream<Item = Result<RecordBatch, E>> + Unpin,
+    row_cap: usize,
+    result_title: String,
+    label_capped: bool,
+) -> (QueryResults, String, Option<String>, bool) {
+    let mut batches = Vec::new();
+    let mut total_rows = 0usize;
+    let mut truncated = false;
+    let mut stream_err = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(batch) => {
+                let remaining = row_cap.saturating_sub(total_rows);
+                if batch.num_rows() > remaining {
+                    if remaining > 0 {
+                        batches.push(batch.slice(0, remaining));
+                        total_rows += remaining;
+                    }
+                    truncated = true;
+                    break;
+                }
+                total_rows += batch.num_rows();
+                batches.push(batch);
+            }
+            Err(err) => {
+                stream_err = Some(err.to_string());
+                break;
+            }
+        }
+    }
+    stream_err.map_or_else(
+        || {
+            let res = QueryResults::from_batches(&batches)
+                .with_title(result_title)
+                .with_truncated(truncated);
+            let status = if truncated && label_capped {
+                format!("{total_rows}+ rows (capped)")
+            } else {
+                format!("{total_rows} rows")
+            };
+            (res, status, None, truncated)
+        },
+        |err| {
+            (
+                QueryResults::from_error(&err),
+                "Query failed".to_string(),
+                None,
+                false,
+            )
+        },
+    )
+}
+
+fn should_use_stream(sql: &str) -> bool {
+    let first = sql.split_whitespace().next().map(str::to_ascii_uppercase);
+    matches!(first.as_deref(), Some("SELECT" | "WITH" | "VALUES"))
 }
 
 fn derive_result_title(sql: &str) -> String {
@@ -553,6 +700,7 @@ mod tests {
         handle.send(DbCommand::PreviewTable {
             name: "items".to_string(),
             limit: 2,
+            offset: 0,
             tab_id: Some(2),
         });
         match recv_event(&handle) {
@@ -567,10 +715,15 @@ mod tests {
         }
         match recv_event(&handle) {
             DbEvent::QueryFinished {
-                tab_id, results, ..
+                tab_id,
+                results,
+                preview_context,
+                ..
             } => {
                 assert_eq!(tab_id, Some(2));
                 assert_eq!(results.row_count(), 2);
+                assert!(results.truncated);
+                assert_eq!(preview_context, Some(("items".to_string(), 0, true)));
                 assert_eq!(results.headers, vec!["id", "name"]);
             }
             other => panic!("expected QueryFinished, got {other:?}"),
