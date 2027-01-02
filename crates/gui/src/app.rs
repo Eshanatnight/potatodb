@@ -33,7 +33,7 @@ use crate::sql::{
 };
 use crate::tabs::QueryTabs;
 use crate::theme::{Palette, ThemeChoice, apply_palette};
-use crate::worker::{DbCommand, DbEvent, DbHandle};
+use crate::worker::{CatalogObjects, DbCommand, DbEvent, DbHandle};
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
 const SIDEBAR_HIDE_WIDTH: f32 = 540.0;
@@ -81,6 +81,7 @@ enum ModalKind {
     Settings,
     RowInspector,
     History,
+    ConfirmDrop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -214,6 +215,8 @@ pub struct PotatoApp {
     recent: RecentDatabases,
     busy: bool,
     tables: Vec<String>,
+    objects: CatalogObjects,
+    drop_target: Option<String>,
     selected_table: usize,
     schema_cache: HashMap<String, Vec<(String, String)>>,
     data_url: String,
@@ -295,6 +298,8 @@ impl PotatoApp {
             recent,
             busy: true,
             tables: Vec::new(),
+            objects: CatalogObjects::default(),
+            drop_target: None,
             selected_table: 0,
             schema_cache: HashMap::new(),
             data_url,
@@ -344,7 +349,11 @@ impl PotatoApp {
     fn drain_worker_events(&mut self) {
         while let Some(event) = self.worker.try_recv() {
             match event {
-                DbEvent::Opened { data_url, tables } => self.handle_opened(&data_url, tables),
+                DbEvent::Opened {
+                    data_url,
+                    tables,
+                    objects,
+                } => self.handle_opened(&data_url, tables, objects),
                 DbEvent::OpenFailed { data_url, error } => {
                     self.handle_open_failed(&data_url, error);
                 }
@@ -355,6 +364,7 @@ impl PotatoApp {
                     elapsed,
                     toast,
                     tables,
+                    objects,
                     clear_schema_cache,
                     preview_context,
                 } => {
@@ -365,6 +375,7 @@ impl PotatoApp {
                         elapsed,
                         toast,
                         tables,
+                        objects,
                         clear_schema_cache,
                         preview_context,
                     );
@@ -382,11 +393,12 @@ impl PotatoApp {
         }
     }
 
-    fn handle_opened(&mut self, data_url: &str, tables: Vec<String>) {
+    fn handle_opened(&mut self, data_url: &str, tables: Vec<String>, objects: CatalogObjects) {
         let has_tables = !tables.is_empty();
         self.recent.record(data_url);
         data_url.clone_into(&mut self.data_url);
         self.tables = tables;
+        self.objects = objects;
         self.selected_table = 0;
         self.schema_cache.clear();
         self.tabs.clear_all_results();
@@ -433,6 +445,7 @@ impl PotatoApp {
         elapsed: String,
         toast: Option<String>,
         tables: Option<Vec<String>>,
+        objects: Option<CatalogObjects>,
         clear_schema_cache: bool,
         preview_context: Option<(String, usize, bool)>,
     ) {
@@ -468,6 +481,9 @@ impl PotatoApp {
         }
         if clear_schema_cache {
             self.schema_cache.clear();
+        }
+        if let Some(new_objects) = objects {
+            self.objects = new_objects;
         }
         if let Some(new_tables) = tables {
             self.tables = new_tables;
@@ -713,7 +729,8 @@ impl PotatoApp {
             ModalKind::OpenDb
             | ModalKind::Settings
             | ModalKind::RowInspector
-            | ModalKind::History => {
+            | ModalKind::History
+            | ModalKind::ConfirmDrop => {
                 if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                     self.modal = ModalKind::None;
                 }
@@ -1308,6 +1325,7 @@ impl PotatoApp {
                     }
 
                     let mut clicked_idx = None;
+                    let mut table_action: Option<(usize, TableAction)> = None;
                     for (global_idx, name) in filtered {
                         let selected = global_idx == self.selected_table;
                         let row_w = ui.available_width();
@@ -1345,15 +1363,86 @@ impl PotatoApp {
                         if row_resp.clicked() || row_resp.double_clicked() {
                             clicked_idx = Some(global_idx);
                         }
+                        row_resp.context_menu(|ui| {
+                            if let Some(act) = draw_table_context_menu(ui, &name) {
+                                table_action = Some((global_idx, act));
+                                ui.close();
+                            }
+                        });
                     }
 
-                    if let Some(idx) = clicked_idx {
+                    if let Some((idx, act)) = table_action {
+                        self.apply_table_action(ui.ctx(), idx, act);
+                    } else if let Some(idx) = clicked_idx {
                         self.focus = Focus::Sidebar;
                         self.selected_table = idx;
                         self.preview_selected_table();
                     }
+
+                    self.draw_sidebar_other_objects(ui, &needle, p);
                 });
         });
+    }
+
+    fn apply_table_action(&mut self, ctx: &egui::Context, idx: usize, action: TableAction) {
+        let Some(name) = self.tables.get(idx).cloned() else {
+            return;
+        };
+        self.focus = Focus::Sidebar;
+        self.selected_table = idx;
+        match action {
+            TableAction::Preview => self.preview_table_page(name, 0),
+            TableAction::Count => {
+                let escaped = name.replace('"', "\"\"");
+                self.dispatch_execute(format!("SELECT COUNT(*) AS row_count FROM \"{escaped}\""));
+            }
+            TableAction::Describe => self.describe_selected_table(),
+            TableAction::CopyName => {
+                ctx.copy_text(name.clone());
+                self.set_toast(format!("Copied {name}"), false);
+            }
+            TableAction::Export => {
+                self.preview_table_page(name, 0);
+                self.open_export_modal(None);
+            }
+            TableAction::Drop => {
+                self.drop_target = Some(name);
+                self.modal = ModalKind::ConfirmDrop;
+            }
+        }
+    }
+
+    fn draw_sidebar_other_objects(&mut self, ui: &mut egui::Ui, needle: &str, p: Palette) {
+        let mut preview_view: Option<String> = None;
+        draw_object_section(ui, "VIEWS", &self.objects.views, needle, p, |v| {
+            preview_view = Some(v.to_string());
+        });
+        let idx_labels: Vec<String> = self
+            .objects
+            .indexes
+            .iter()
+            .map(|(n, t)| format!("{n} ({t})"))
+            .collect();
+        draw_object_section(ui, "INDEXES", &idx_labels, needle, p, |_| {});
+        draw_object_section(ui, "SEQUENCES", &self.objects.sequences, needle, p, |_| {});
+        draw_object_section(ui, "FUNCTIONS", &self.objects.functions, needle, p, |_| {});
+        let user_labels: Vec<String> = self
+            .objects
+            .users
+            .iter()
+            .map(|(u, roles)| {
+                if roles.is_empty() {
+                    u.clone()
+                } else {
+                    format!("{u} [{}]", roles.join(", "))
+                }
+            })
+            .collect();
+        draw_object_section(ui, "USERS", &user_labels, needle, p, |_| {});
+
+        if let Some(view) = preview_view {
+            self.preview_table_page(view, 0);
+        }
     }
 
     // ── SQL Editor ───────────────────────────────────────────────────────────
@@ -2034,6 +2123,57 @@ impl PotatoApp {
             ModalKind::Settings => self.draw_settings_modal(ctx),
             ModalKind::RowInspector => self.draw_row_inspector_modal(ctx),
             ModalKind::History => self.draw_history_modal(ctx),
+            ModalKind::ConfirmDrop => self.draw_confirm_drop_modal(ctx),
+        }
+    }
+
+    fn draw_confirm_drop_modal(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let Some(target) = self.drop_target.clone() else {
+            self.modal = ModalKind::None;
+            return;
+        };
+        let mut confirm = false;
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("confirm_drop_modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(400.0);
+                draw_modal_header(ui, "Drop Table", p);
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Are you sure you want to permanently drop table \"{target}\"?"
+                    ))
+                    .color(p.text)
+                    .size(13.0),
+                );
+                ui.add_space(18.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let drop_btn = egui::Button::new(
+                        RichText::new("Drop table").color(Color32::WHITE).strong(),
+                    )
+                    .fill(p.error)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(vec2(92.0, 32.0));
+                    if ui.add(drop_btn).clicked() {
+                        confirm = true;
+                    }
+                    if ghost_button(ui, "Cancel", p.subtext0, 13.0).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if confirm {
+            let escaped = target.replace('"', "\"\"");
+            self.dispatch_execute(format!("DROP TABLE \"{escaped}\""));
+            self.drop_target = None;
+            self.modal = ModalKind::None;
+        } else if close || modal.should_close() {
+            self.drop_target = None;
+            self.modal = ModalKind::None;
         }
     }
 
@@ -2748,6 +2888,75 @@ fn primary_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response 
             .corner_radius(CornerRadius::same(7))
             .min_size(vec2(74.0, 32.0)),
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TableAction {
+    Preview,
+    Count,
+    Describe,
+    CopyName,
+    Export,
+    Drop,
+}
+
+fn draw_table_context_menu(ui: &mut egui::Ui, _name: &str) -> Option<TableAction> {
+    if ui.button("Preview rows").clicked() {
+        return Some(TableAction::Preview);
+    }
+    if ui.button("SELECT COUNT(*)").clicked() {
+        return Some(TableAction::Count);
+    }
+    if ui.button("Describe schema").clicked() {
+        return Some(TableAction::Describe);
+    }
+    if ui.button("Copy table name").clicked() {
+        return Some(TableAction::CopyName);
+    }
+    if ui.button("Export table…").clicked() {
+        return Some(TableAction::Export);
+    }
+    ui.separator();
+    if ui.button("Drop table…").clicked() {
+        return Some(TableAction::Drop);
+    }
+    None
+}
+
+fn draw_object_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    items: &[String],
+    needle: &str,
+    p: Palette,
+    mut on_click: impl FnMut(&str),
+) {
+    let filtered: Vec<&String> = items
+        .iter()
+        .filter(|s| needle.is_empty() || s.to_ascii_lowercase().contains(needle))
+        .collect();
+    if filtered.is_empty() {
+        return;
+    }
+    ui.add_space(10.0);
+    egui::CollapsingHeader::new(
+        RichText::new(format!("{title} ({})", filtered.len()))
+            .color(p.overlay0)
+            .strong()
+            .size(10.5),
+    )
+    .id_salt(format!("sidebar_section_{title}"))
+    .default_open(false)
+    .show(ui, |ui| {
+        for item in filtered {
+            let resp = ui.add(
+                egui::Button::new(RichText::new(item).color(p.subtext1).size(12.0)).frame(false),
+            );
+            if resp.clicked() {
+                on_click(item);
+            }
+        }
+    });
 }
 
 fn draw_sidebar_schema(ui: &mut egui::Ui, p: Palette, cols: &[(String, String)]) {

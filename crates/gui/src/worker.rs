@@ -43,6 +43,16 @@ pub enum DbCommand {
     LoadRecentQueries,
 }
 
+/// Catalog metadata exposed by `PotatoDB` for the sidebar object browser.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogObjects {
+    pub views: Vec<String>,
+    pub indexes: Vec<(String, String)>,
+    pub sequences: Vec<String>,
+    pub functions: Vec<String>,
+    pub users: Vec<(String, Vec<String>)>,
+}
+
 /// Events sent from the database worker back to the GUI thread.
 #[derive(Debug)]
 pub enum DbEvent {
@@ -50,6 +60,7 @@ pub enum DbEvent {
     Opened {
         data_url: String,
         tables: Vec<String>,
+        objects: CatalogObjects,
     },
     /// Opening a database failed; the previous connection (if any) remains active.
     OpenFailed { data_url: String, error: String },
@@ -61,6 +72,7 @@ pub enum DbEvent {
         elapsed: String,
         toast: Option<String>,
         tables: Option<Vec<String>>,
+        objects: Option<CatalogObjects>,
         clear_schema_cache: bool,
         preview_context: Option<(String, usize, bool)>,
     },
@@ -167,11 +179,13 @@ impl WorkerState {
             Ok(mut db) => {
                 let url = db.data_url().to_string();
                 let tables = fetch_tables(&mut db).await;
+                let objects = fetch_objects(&db);
                 let first = tables.first().cloned();
                 self.db = Some(db);
                 self.emit(DbEvent::Opened {
                     data_url: url,
                     tables,
+                    objects,
                 });
                 if let Some(first_table) = first {
                     self.preview_table(&first_table, preview_limit, 0, None)
@@ -235,6 +249,7 @@ impl WorkerState {
             elapsed: format_elapsed(start.elapsed()),
             toast: None,
             tables: None,
+            objects: None,
             clear_schema_cache: false,
             preview_context: None,
         });
@@ -293,6 +308,7 @@ impl WorkerState {
         };
         let elapsed = format_timing(self.show_timing, db, start.elapsed());
         let tables = Some(fetch_tables(db).await);
+        let objects = Some(fetch_objects(db));
         self.emit(DbEvent::QueryFinished {
             tab_id,
             results: Box::new(results),
@@ -300,6 +316,7 @@ impl WorkerState {
             elapsed,
             toast,
             tables,
+            objects,
             clear_schema_cache: true,
             preview_context: None,
         });
@@ -381,10 +398,10 @@ impl WorkerState {
             }
         };
 
-        let tables = if refresh_tables {
-            Some(fetch_tables(db).await)
+        let (tables, objects) = if refresh_tables {
+            (Some(fetch_tables(db).await), Some(fetch_objects(db)))
         } else {
-            None
+            (None, None)
         };
         let preview_context = preview_page_info.map(|(name, page, _)| (name, page, has_more));
 
@@ -395,6 +412,7 @@ impl WorkerState {
             elapsed,
             toast,
             tables,
+            objects,
             clear_schema_cache,
             preview_context,
         });
@@ -424,6 +442,26 @@ fn run_worker(cmd_rx: &Receiver<DbCommand>, evt_tx: Sender<DbEvent>, ctx: egui::
 
     while let Ok(cmd) = cmd_rx.recv() {
         rt.block_on(state.handle_command(cmd));
+    }
+}
+
+fn fetch_objects(db: &PotatoDB) -> CatalogObjects {
+    let mut views = db.view_names();
+    views.sort();
+    let mut indexes = db.indexes();
+    indexes.sort();
+    let mut sequences = db.sequence_names();
+    sequences.sort();
+    let mut functions = db.function_names();
+    functions.sort();
+    let mut users = db.user_info();
+    users.sort_by(|a, b| a.0.cmp(&b.0));
+    CatalogObjects {
+        views,
+        indexes,
+        sequences,
+        functions,
+        users,
     }
 }
 
@@ -658,7 +696,9 @@ mod tests {
         });
 
         match recv_event(&handle) {
-            DbEvent::Opened { data_url, tables } => {
+            DbEvent::Opened {
+                data_url, tables, ..
+            } => {
                 assert!(data_url.contains("memory"));
                 assert!(tables.is_empty());
             }
