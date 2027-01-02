@@ -37,6 +37,7 @@ const MAX_COMPLETION_ITEMS: usize = 8;
 const QUERY_EDITOR_ID: &str = "potatodb_sql_input";
 const EXPORT_PATH_ID: &str = "potatodb_export_path";
 const TABLE_FILTER_ID: &str = "potatodb_table_filter";
+const RESULTS_FILTER_ID: &str = "potatodb_results_filter";
 const MAC_TRAFFIC_LIGHT_PAD: f32 = 74.0;
 const ROW_HEIGHT: f32 = 32.0;
 const HEADER_HEIGHT: f32 = 30.0;
@@ -73,12 +74,14 @@ enum ModalKind {
     Export,
     OpenDb,
     Settings,
+    RowInspector,
 }
 
 #[derive(Default)]
 struct PendingUi {
     cursor_char: Option<usize>,
     focus_query: bool,
+    focus_filter: bool,
     scroll_to_selected_row: bool,
 }
 
@@ -402,6 +405,7 @@ impl PotatoApp {
         target.selected_row = selected_row;
         target.selected_col = selected_row.map(|_| 0);
         target.results_h_scroll = 0;
+        target.results_filter.clear();
         target.results = results;
         target.status = status;
         target.elapsed = elapsed;
@@ -630,7 +634,7 @@ impl PotatoApp {
                 }
                 return;
             }
-            ModalKind::OpenDb | ModalKind::Settings => {
+            ModalKind::OpenDb | ModalKind::Settings | ModalKind::RowInspector => {
                 if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                     self.modal = ModalKind::None;
                 }
@@ -665,6 +669,10 @@ impl PotatoApp {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.open_export_modal(None);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            self.pending.focus_filter = true;
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
@@ -1542,9 +1550,13 @@ impl PotatoApp {
             .inner_margin(Margin::symmetric(0, 0));
 
         let resp = CentralPanel::default().frame(frame).show(ui, |ui| {
+            let total_rows = self.tabs.active().results.unfiltered_row_count();
             let row_count = self.tabs.active().results.row_count();
+            let has_data = self.tabs.active().results.has_tabular_data();
 
-            // Subtle header row (`users · 4 rows` + ghost Export button).
+            // Subtle header row (`users · 4 rows` + filter box + Inspect/Export buttons).
+            let mut open_inspector = false;
+            let mut open_export = false;
             Frame::NONE
                 .fill(p.base)
                 .inner_margin(Margin::symmetric(16, 10))
@@ -1558,23 +1570,41 @@ impl PotatoApp {
                             .as_deref()
                             .unwrap_or("Results");
                         ui.label(RichText::new(name).color(p.text).strong().size(13.5));
-                        if row_count > 0 {
-                            ui.label(
-                                RichText::new(format!("·  {row_count} rows"))
-                                    .color(p.subtext0)
-                                    .size(12.5),
-                            );
+                        if total_rows > 0 {
+                            let label = if row_count == total_rows {
+                                format!("·  {row_count} rows")
+                            } else {
+                                format!("·  {row_count} / {total_rows} rows")
+                            };
+                            ui.label(RichText::new(label).color(p.subtext0).size(12.5));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ghost_button(ui, "Export", p.subtext0, 12.0)
                                 .on_hover_text("Export results (Ctrl/Cmd+S)")
                                 .clicked()
                             {
-                                self.open_export_modal(None);
+                                open_export = true;
+                            }
+                            if has_data
+                                && self.tabs.active().selected_row.is_some()
+                                && ghost_button(ui, "Inspect", p.subtext0, 12.0)
+                                    .on_hover_text("Inspect selected row (double-click any cell)")
+                                    .clicked()
+                            {
+                                open_inspector = true;
+                            }
+                            if has_data {
+                                self.draw_results_filter_box(ui, p);
                             }
                         });
                     });
                 });
+            if open_export {
+                self.open_export_modal(None);
+            }
+            if open_inspector {
+                self.modal = ModalKind::RowInspector;
+            }
 
             let h_rect = ui.available_rect_before_wrap();
             ui.painter()
@@ -1620,6 +1650,43 @@ impl PotatoApp {
         }
     }
 
+    fn draw_results_filter_box(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let tab = self.tabs.active_mut();
+        let filter_id = Id::unique(RESULTS_FILTER_ID);
+        Frame::NONE
+            .fill(p.mantle)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if !tab.results_filter.is_empty()
+                        && ghost_button(ui, "×", p.overlay0, 11.5).clicked()
+                    {
+                        tab.results_filter.clear();
+                    }
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut tab.results_filter)
+                            .id(filter_id)
+                            .frame(Frame::NONE)
+                            .desired_width(136.0)
+                            .font(FontId::proportional(11.5))
+                            .hint_text("Filter rows…"),
+                    );
+                    if self.pending.focus_filter {
+                        self.pending.focus_filter = false;
+                        resp.request_focus();
+                    }
+                });
+            });
+        let filter_val = tab.results_filter.clone();
+        if tab.results.filter() != filter_val.trim() {
+            tab.results.set_filter(&filter_val);
+            tab.selected_row = (tab.results.row_count() > 0).then_some(0);
+        }
+    }
+
     fn draw_results_table(&mut self, ui: &mut egui::Ui, p: Palette, row_count: usize) {
         let table_name = self
             .tabs
@@ -1639,7 +1706,7 @@ impl PotatoApp {
         } else {
             None
         };
-        let (clicked_col, clicked_cell, copy_toast) =
+        let (clicked_col, clicked_cell, inspect_cell, copy_toast) =
             render_results_table(ui, tab, &table_name, h_skip, scroll_row, p, row_count);
 
         if let Some(col) = clicked_col {
@@ -1652,6 +1719,11 @@ impl PotatoApp {
                 self.pending.scroll_to_selected_row = tab.selected_row.is_some();
             }
             self.focus = Focus::Results;
+        } else if let Some((row_idx, col_idx)) = inspect_cell {
+            tab.selected_row = Some(row_idx);
+            tab.selected_col = Some(col_idx);
+            self.focus = Focus::Results;
+            self.modal = ModalKind::RowInspector;
         } else if let Some((row_idx, col_idx)) = clicked_cell {
             tab.selected_row = Some(row_idx);
             tab.selected_col = Some(col_idx);
@@ -1757,6 +1829,90 @@ impl PotatoApp {
             ModalKind::Export => self.draw_export_modal(ctx),
             ModalKind::OpenDb => self.draw_open_db_modal(ctx),
             ModalKind::Settings => self.draw_settings_modal(ctx),
+            ModalKind::RowInspector => self.draw_row_inspector_modal(ctx),
+        }
+    }
+
+    fn draw_row_inspector_modal(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let Some(row_idx) = self.tabs.active().selected_row else {
+            self.modal = ModalKind::None;
+            return;
+        };
+        let mut toast_msg = None;
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("row_inspector_modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(540.0);
+                draw_modal_header(ui, &format!("Row {} Inspector", row_idx + 1), p);
+                ui.add_space(12.0);
+                let results = &self.tabs.active().results;
+                let Some(row) = results.row(row_idx) else {
+                    ui.label(RichText::new("Row is no longer visible.").color(p.overlay0));
+                    return;
+                };
+                ScrollArea::vertical()
+                    .id_salt("row_inspector_scroll")
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        for (col_idx, header) in results.headers.iter().enumerate() {
+                            let val = row.get(col_idx).map_or("", String::as_str);
+                            let is_null = results.is_null_at(row_idx, col_idx);
+                            let col_type = results.column_type(col_idx).unwrap_or("text");
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(header).color(p.text).strong().size(12.0));
+                                ui.label(
+                                    RichText::new(col_type)
+                                        .color(p.overlay0)
+                                        .monospace()
+                                        .size(10.5),
+                                );
+                                if is_null {
+                                    ui.label(
+                                        RichText::new("NULL")
+                                            .color(p.overlay0)
+                                            .italics()
+                                            .size(10.5),
+                                    );
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ghost_button(ui, "Copy", p.subtext0, 11.0).clicked() {
+                                        ui.ctx().copy_text(val.to_string());
+                                        toast_msg = Some(format!("Copied {header}"));
+                                    }
+                                });
+                            });
+                            Frame::NONE
+                                .fill(p.base)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let text = if is_null {
+                                        RichText::new("NULL").color(p.overlay0).italics()
+                                    } else {
+                                        RichText::new(val).color(p.text)
+                                    };
+                                    ui.label(text.monospace().size(12.0));
+                                });
+                            ui.add_space(8.0);
+                        }
+                    });
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "Done", p).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(msg) = toast_msg {
+            self.set_toast(msg, false);
+        }
+        if close || modal.should_close() {
+            self.modal = ModalKind::None;
         }
     }
 
@@ -1869,6 +2025,7 @@ impl PotatoApp {
                             ("⌘[ / ⌘]", "Previous / next tab"),
                             ("⌘S / Ctrl+S", "Export results"),
                             ("⌘C / Ctrl+C", "Copy selected cell / row"),
+                            ("⌘F / Ctrl+F", "Filter loaded rows"),
                             ("⌘L / Ctrl+L", "Clear results"),
                             ("F1 / ?", "Toggle help"),
                             ("⌘Q / Ctrl+Q", "Quit"),
@@ -2328,8 +2485,16 @@ fn draw_s3_fields(ui: &mut egui::Ui, dialog: &mut OpenDbDialog, p: Palette) {
 struct TableInteraction {
     clicked_col: Option<usize>,
     clicked_cell: Option<(usize, usize)>,
+    inspect_cell: Option<(usize, usize)>,
     copy_toast: Option<String>,
 }
+
+type TableResult = (
+    Option<usize>,
+    Option<(usize, usize)>,
+    Option<(usize, usize)>,
+    Option<String>,
+);
 
 fn render_results_table(
     ui: &mut egui::Ui,
@@ -2339,7 +2504,7 @@ fn render_results_table(
     scroll_row: Option<usize>,
     p: Palette,
     row_count: usize,
-) -> (Option<usize>, Option<(usize, usize)>, Option<String>) {
+) -> TableResult {
     let visible_headers = &tab.results.headers[h_skip..];
     let visible_widths = &tab.results.column_char_widths[h_skip..];
     let visible_numeric = &tab.results.numeric_columns[h_skip..];
@@ -2347,6 +2512,7 @@ fn render_results_table(
     let mut act = TableInteraction {
         clicked_col: None,
         clicked_cell: None,
+        inspect_cell: None,
         copy_toast: None,
     };
 
@@ -2411,7 +2577,12 @@ fn render_results_table(
                 });
         });
 
-    (act.clicked_col, act.clicked_cell, act.copy_toast)
+    (
+        act.clicked_col,
+        act.clicked_cell,
+        act.inspect_cell,
+        act.copy_toast,
+    )
 }
 
 fn render_result_row(
@@ -2458,10 +2629,16 @@ fn render_result_row(
                 draw_cell(ui, val, kind, p);
             });
         });
-        if cell_resp.clicked() {
+        if cell_resp.double_clicked() {
+            act.inspect_cell = Some((row_idx, abs_col));
+        } else if cell_resp.clicked() {
             act.clicked_cell = Some((row_idx, abs_col));
         }
         cell_resp.context_menu(|ui| {
+            if ui.button("Inspect row").clicked() {
+                act.inspect_cell = Some((row_idx, abs_col));
+                ui.close();
+            }
             if let Some(msg) =
                 draw_cell_context_menu(ui, &tab.results, row_idx, abs_col, val, table_name)
             {

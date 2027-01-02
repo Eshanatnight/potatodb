@@ -117,8 +117,10 @@ pub struct QueryResults {
     pub column_char_widths: Vec<usize>,
     /// True when every non-null value in the column is numeric.
     pub numeric_columns: Vec<bool>,
-    /// Display order mapping into `rows`; empty represents original query order.
+    /// Display order mapping into `rows`; empty represents original unfiltered/unsorted order.
     row_order: Vec<usize>,
+    /// Case-insensitive substring filter applied across all cells in a row.
+    filter_text: String,
     sort: Option<ColumnSort>,
     pub message: Option<String>,
     pub is_error: bool,
@@ -158,6 +160,7 @@ impl QueryResults {
                 column_char_widths: widths,
                 numeric_columns,
                 row_order: Vec::new(),
+                filter_text: String::new(),
                 sort: None,
                 message: None,
                 is_error: false,
@@ -223,6 +226,7 @@ impl QueryResults {
             column_char_widths: widths,
             numeric_columns,
             row_order: Vec::new(),
+            filter_text: String::new(),
             sort: None,
             message: None,
             is_error: false,
@@ -274,6 +278,7 @@ impl QueryResults {
             column_char_widths: widths,
             numeric_columns,
             row_order: Vec::new(),
+            filter_text: String::new(),
             sort: None,
             message: None,
             is_error: false,
@@ -294,6 +299,7 @@ impl QueryResults {
             column_char_widths: Vec::new(),
             numeric_columns: Vec::new(),
             row_order: Vec::new(),
+            filter_text: String::new(),
             sort: None,
             message: Some(msg),
             is_error: false,
@@ -314,6 +320,7 @@ impl QueryResults {
             column_char_widths: Vec::new(),
             numeric_columns: Vec::new(),
             row_order: Vec::new(),
+            filter_text: String::new(),
             sort: None,
             message: Some(format!("ERROR: {err}")),
             is_error: true,
@@ -330,9 +337,36 @@ impl QueryResults {
         !self.headers.is_empty()
     }
 
+    /// Returns the number of currently visible rows (after applying any active filter).
     #[must_use]
     pub const fn row_count(&self) -> usize {
+        if self.filter_text.is_empty() {
+            self.rows.len()
+        } else {
+            self.row_order.len()
+        }
+    }
+
+    /// Returns the total number of rows before filtering.
+    #[must_use]
+    pub const fn unfiltered_row_count(&self) -> usize {
         self.rows.len()
+    }
+
+    /// Returns the active case-insensitive row filter string.
+    #[must_use]
+    pub fn filter(&self) -> &str {
+        &self.filter_text
+    }
+
+    /// Sets a case-insensitive substring filter across all cells in each row.
+    pub fn set_filter(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if self.filter_text == trimmed {
+            return;
+        }
+        self.filter_text = trimmed.to_string();
+        self.rebuild_row_order();
     }
 
     /// Returns the active column sort, if any.
@@ -363,16 +397,33 @@ impl QueryResults {
             }),
         };
         self.sort = next;
-        self.row_order = match next {
-            Some(sort) if !self.rows.is_empty() => sort_indices(&self.rows, sort),
-            _ => Vec::new(),
+        self.rebuild_row_order();
+    }
+
+    fn rebuild_row_order(&mut self) {
+        if self.rows.is_empty() || (self.sort.is_none() && self.filter_text.is_empty()) {
+            self.row_order.clear();
+            return;
+        }
+        let mut indices = match self.sort {
+            Some(sort) => sort_indices(&self.rows, sort),
+            None => (0..self.rows.len()).collect(),
         };
+        if !self.filter_text.is_empty() {
+            let needle = self.filter_text.to_ascii_lowercase();
+            indices.retain(|&raw_idx| {
+                self.rows[raw_idx]
+                    .iter()
+                    .any(|cell| cell.to_ascii_lowercase().contains(&needle))
+            });
+        }
+        self.row_order = indices;
     }
 
     /// Maps a display row index to its underlying index in `rows`.
     #[must_use]
     pub fn raw_row_index(&self, display_idx: usize) -> Option<usize> {
-        if display_idx >= self.rows.len() {
+        if display_idx >= self.row_count() {
             return None;
         }
         if self.row_order.is_empty() {
@@ -388,23 +439,23 @@ impl QueryResults {
         if raw_idx >= self.rows.len() {
             return None;
         }
-        if self.row_order.is_empty() {
+        if self.row_order.is_empty() && self.filter_text.is_empty() {
             Some(raw_idx)
         } else {
             self.row_order.iter().position(|&idx| idx == raw_idx)
         }
     }
 
-    /// Returns the row at `display_idx` in the current sort order.
+    /// Returns the row at `display_idx` in the current sort/filter order.
     #[must_use]
     pub fn row(&self, display_idx: usize) -> Option<&[String]> {
         let raw_idx = self.raw_row_index(display_idx)?;
         self.rows.get(raw_idx).map(Vec::as_slice)
     }
 
-    /// Iterates over rows in the current sort order.
+    /// Iterates over visible rows in the current sort/filter order.
     pub fn iter_rows(&self) -> impl Iterator<Item = &[String]> {
-        (0..self.rows.len()).filter_map(|i| self.row(i))
+        (0..self.row_count()).filter_map(|i| self.row(i))
     }
 
     /// Returns `true` when the cell at `(display_row, col)` is an Arrow SQL `NULL`.
@@ -461,7 +512,7 @@ impl QueryResults {
         if self.batches.is_empty() {
             return Err("no Arrow record batches available for Parquet export".to_string());
         }
-        if self.row_order.is_empty() {
+        if self.row_order.is_empty() && self.filter_text.is_empty() {
             return Ok(self.batches.clone());
         }
         let schema = self.batches[0].schema();
@@ -831,5 +882,33 @@ mod tests {
                 direction: SortDirection::Ascending,
             })
         );
+    }
+
+    #[test]
+    fn filter_composes_with_sort_and_tracks_counts() {
+        let mut results = QueryResults::from_table(
+            vec!["id".to_string(), "name".to_string()],
+            vec![
+                vec!["3".to_string(), "Russet Potato".to_string()],
+                vec!["1".to_string(), "Sweet Corn".to_string()],
+                vec!["2".to_string(), "Yukon potato".to_string()],
+            ],
+        );
+
+        results.set_filter("POTATO");
+        assert_eq!(results.unfiltered_row_count(), 3);
+        assert_eq!(results.row_count(), 2);
+        assert_eq!(col_values(&results, 0), vec!["3", "2"]);
+
+        results.toggle_sort(0);
+        assert_eq!(col_values(&results, 0), vec!["2", "3"]);
+
+        results.set_filter("missing");
+        assert_eq!(results.row_count(), 0);
+        assert!(results.row(0).is_none());
+
+        results.set_filter("");
+        assert_eq!(results.row_count(), 3);
+        assert_eq!(col_values(&results, 0), vec!["1", "2", "3"]);
     }
 }
