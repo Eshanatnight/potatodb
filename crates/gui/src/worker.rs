@@ -20,10 +20,14 @@ pub enum DbCommand {
         config: ConnectionConfig,
         preview_limit: usize,
     },
-    /// Executes a SQL statement.
-    Execute(String),
+    /// Executes a SQL statement, optionally tagging the result for a specific tab.
+    Execute { sql: String, tab_id: Option<usize> },
     /// Loads schema (if needed) and runs `SELECT * FROM "<table>" LIMIT <limit>`.
-    PreviewTable { name: String, limit: usize },
+    PreviewTable {
+        name: String,
+        limit: usize,
+        tab_id: Option<usize>,
+    },
     /// Fetches column names and types for `table_name`.
     LoadSchema(String),
     /// Enables or disables detailed query I/O timing output.
@@ -42,6 +46,7 @@ pub enum DbEvent {
     OpenFailed { data_url: String, error: String },
     /// A query finished.
     QueryFinished {
+        tab_id: Option<usize>,
         results: Box<QueryResults>,
         status: String,
         elapsed: String,
@@ -121,8 +126,12 @@ impl WorkerState {
                 config,
                 preview_limit,
             } => self.open_database(config, preview_limit).await,
-            DbCommand::Execute(sql) => self.execute_sql(&sql, true).await,
-            DbCommand::PreviewTable { name, limit } => self.preview_table(&name, limit).await,
+            DbCommand::Execute { sql, tab_id } => self.execute_sql(&sql, true, tab_id).await,
+            DbCommand::PreviewTable {
+                name,
+                limit,
+                tab_id,
+            } => self.preview_table(&name, limit, tab_id).await,
             DbCommand::LoadSchema(name) => self.load_schema(&name).await,
             DbCommand::SetTiming(enabled) => {
                 self.show_timing = enabled;
@@ -145,7 +154,7 @@ impl WorkerState {
                     tables,
                 });
                 if let Some(first_table) = first {
-                    self.preview_table(&first_table, preview_limit).await;
+                    self.preview_table(&first_table, preview_limit, None).await;
                 }
             }
             Err(err) => {
@@ -157,11 +166,11 @@ impl WorkerState {
         }
     }
 
-    async fn preview_table(&mut self, name: &str, limit: usize) {
+    async fn preview_table(&mut self, name: &str, limit: usize, tab_id: Option<usize>) {
         self.load_schema(name).await;
         let escaped = name.replace('"', "\"\"");
         let sql = format!("SELECT * FROM \"{escaped}\" LIMIT {}", limit.max(1));
-        self.execute_sql(&sql, false).await;
+        self.execute_sql(&sql, false, tab_id).await;
     }
 
     async fn load_schema(&mut self, table_name: &str) {
@@ -176,8 +185,9 @@ impl WorkerState {
         }
     }
 
-    fn emit_no_db_error(&self, start: Instant) {
+    fn emit_no_db_error(&self, start: Instant, tab_id: Option<usize>) {
         self.emit(DbEvent::QueryFinished {
+            tab_id,
             results: Box::new(QueryResults::from_error(
                 "No database open. Click Open (Ctrl+O).",
             )),
@@ -189,10 +199,10 @@ impl WorkerState {
         });
     }
 
-    async fn execute_sql(&mut self, sql: &str, refresh_tables: bool) {
+    async fn execute_sql(&mut self, sql: &str, refresh_tables: bool, tab_id: Option<usize>) {
         let start = Instant::now();
         let Some(db) = self.db.as_mut() else {
-            self.emit_no_db_error(start);
+            self.emit_no_db_error(start, tab_id);
             return;
         };
 
@@ -236,6 +246,7 @@ impl WorkerState {
         };
 
         self.emit(DbEvent::QueryFinished {
+            tab_id,
             results: Box::new(results),
             status,
             elapsed,
@@ -403,16 +414,19 @@ mod tests {
             other => panic!("expected Opened, got {other:?}"),
         }
 
-        handle.send(DbCommand::Execute(
-            "CREATE TABLE items (id INT, name TEXT)".to_string(),
-        ));
+        handle.send(DbCommand::Execute {
+            sql: "CREATE TABLE items (id INT, name TEXT)".to_string(),
+            tab_id: Some(1),
+        });
         match recv_event(&handle) {
             DbEvent::QueryFinished {
+                tab_id,
                 results,
                 tables,
                 clear_schema_cache,
                 ..
             } => {
+                assert_eq!(tab_id, Some(1));
                 assert!(!results.is_error, "create failed: {:?}", results.message);
                 assert!(clear_schema_cache);
                 assert_eq!(tables, Some(vec!["items".to_string()]));
@@ -420,9 +434,10 @@ mod tests {
             other => panic!("expected QueryFinished, got {other:?}"),
         }
 
-        handle.send(DbCommand::Execute(
-            "INSERT INTO items VALUES (1, 'spud'), (2, 'fry'), (3, 'mash')".to_string(),
-        ));
+        handle.send(DbCommand::Execute {
+            sql: "INSERT INTO items VALUES (1, 'spud'), (2, 'fry'), (3, 'mash')".to_string(),
+            tab_id: None,
+        });
         match recv_event(&handle) {
             DbEvent::QueryFinished { results, .. } => {
                 assert!(!results.is_error, "insert failed: {:?}", results.message);
@@ -434,6 +449,7 @@ mod tests {
         handle.send(DbCommand::PreviewTable {
             name: "items".to_string(),
             limit: 2,
+            tab_id: Some(2),
         });
         match recv_event(&handle) {
             DbEvent::SchemaLoaded {
@@ -446,7 +462,10 @@ mod tests {
             other => panic!("expected SchemaLoaded, got {other:?}"),
         }
         match recv_event(&handle) {
-            DbEvent::QueryFinished { results, .. } => {
+            DbEvent::QueryFinished {
+                tab_id, results, ..
+            } => {
+                assert_eq!(tab_id, Some(2));
                 assert_eq!(results.row_count(), 2);
                 assert_eq!(results.headers, vec!["id", "name"]);
             }
@@ -455,7 +474,10 @@ mod tests {
 
         // Detailed timing controlled via SetTiming instead of `\timing`.
         handle.send(DbCommand::SetTiming(true));
-        handle.send(DbCommand::Execute("SELECT COUNT(*) FROM items".to_string()));
+        handle.send(DbCommand::Execute {
+            sql: "SELECT COUNT(*) FROM items".to_string(),
+            tab_id: None,
+        });
         match recv_event(&handle) {
             DbEvent::QueryFinished {
                 results, elapsed, ..

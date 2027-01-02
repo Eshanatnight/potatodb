@@ -366,6 +366,133 @@ pub fn should_execute_on_enter(sql: &str) -> bool {
     !trimmed.is_empty() && trimmed.ends_with(';')
 }
 
+/// Splits `sql` into byte ranges separated by top-level semicolons outside quotes and comments.
+#[must_use]
+pub fn statement_spans(sql: &str) -> Vec<(usize, usize)> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    let mut stmt_start = 0;
+
+    while pos < len {
+        let ch = bytes[pos];
+        if ch == b'\'' {
+            pos += 1;
+            while pos < len {
+                if bytes[pos] == b'\'' {
+                    pos += 1;
+                    if pos < len && bytes[pos] == b'\'' {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    pos += 1;
+                }
+            }
+        } else if ch == b'"' {
+            pos += 1;
+            while pos < len {
+                if bytes[pos] == b'"' {
+                    pos += 1;
+                    if pos < len && bytes[pos] == b'"' {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    pos += 1;
+                }
+            }
+        } else if ch == b'-' && pos + 1 < len && bytes[pos + 1] == b'-' {
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+        } else if ch == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
+            pos += 2;
+            let mut depth = 1u32;
+            while pos < len && depth > 0 {
+                if bytes[pos] == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
+                    pos += 2;
+                    depth += 1;
+                } else if bytes[pos] == b'*' && pos + 1 < len && bytes[pos + 1] == b'/' {
+                    pos += 2;
+                    depth -= 1;
+                } else {
+                    pos += 1;
+                }
+            }
+        } else if ch == b';' {
+            spans.push((stmt_start, pos + 1));
+            pos += 1;
+            stmt_start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+
+    if stmt_start < len {
+        spans.push((stmt_start, len));
+    }
+    spans
+}
+
+/// Returns the non-empty SQL statement containing `cursor_byte`, falling back to the nearest prior statement.
+#[must_use]
+pub fn statement_at_cursor(sql: &str, cursor_byte: usize) -> Option<&str> {
+    let clamped = cursor_byte.min(sql.len());
+    let spans = statement_spans(sql);
+    let mut non_empty = Vec::new();
+    for (start, end) in spans {
+        let slice = &sql[start..end];
+        if !strip_sql_comments(slice).is_empty() {
+            non_empty.push((start, end, slice.trim()));
+        }
+    }
+    if non_empty.is_empty() {
+        return None;
+    }
+    if let Some((_, _, text)) = non_empty
+        .iter()
+        .find(|(start, end, _)| clamped >= *start && clamped <= *end)
+    {
+        return Some(*text);
+    }
+    non_empty
+        .iter()
+        .rfind(|(start, _, _)| *start <= clamped)
+        .or_else(|| non_empty.first())
+        .map(|(_, _, text)| *text)
+}
+
+/// Returns the selected substring for `(start_char, end_char)` when non-empty, else the statement at cursor.
+#[must_use]
+pub fn sql_to_execute(
+    sql: &str,
+    cursor_char: usize,
+    selection_chars: Option<(usize, usize)>,
+) -> Option<&str> {
+    if let Some((a, b)) = selection_chars {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        if lo < hi {
+            let start = char_to_byte(sql, lo);
+            let end = char_to_byte(sql, hi);
+            let selected = sql[start..end].trim();
+            if !selected.is_empty() {
+                return Some(selected);
+            }
+        }
+    }
+    statement_at_cursor(sql, char_to_byte(sql, cursor_char))
+}
+
+fn char_to_byte(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(b, _)| b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +541,30 @@ mod tests {
         assert!(!should_execute_on_enter("\\dt"));
         assert!(!should_execute_on_enter("SELECT 1"));
         assert!(!should_execute_on_enter("   "));
+    }
+
+    #[test]
+    fn statement_at_cursor_respects_quotes_and_comments() {
+        let sql = "SELECT 'a;b'; -- comment;\nSELECT 2; /* ; */ SELECT 3";
+        assert_eq!(statement_at_cursor(sql, 3), Some("SELECT 'a;b';"));
+        let pos_second = sql.find("SELECT 2").expect("second select");
+        assert_eq!(
+            statement_at_cursor(sql, pos_second + 2),
+            Some("-- comment;\nSELECT 2;")
+        );
+        let pos_third = sql.find("SELECT 3").expect("third select");
+        assert_eq!(
+            statement_at_cursor(sql, pos_third + 2),
+            Some("/* ; */ SELECT 3")
+        );
+    }
+
+    #[test]
+    fn sql_to_execute_prefers_non_empty_selection() {
+        let sql = "SELECT 1;\nSELECT 2;";
+        assert_eq!(sql_to_execute(sql, 0, Some((10, 19))), Some("SELECT 2;"));
+        assert_eq!(sql_to_execute(sql, 0, Some((19, 10))), Some("SELECT 2;"));
+        assert_eq!(sql_to_execute(sql, 12, Some((5, 5))), Some("SELECT 2;"));
+        assert_eq!(sql_to_execute("   -- only comment", 0, None), None);
     }
 }

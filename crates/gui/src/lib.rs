@@ -15,6 +15,7 @@ mod recent;
 mod results;
 mod settings;
 mod sql;
+mod tabs;
 mod theme;
 mod worker;
 

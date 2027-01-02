@@ -310,7 +310,7 @@ fn non_null_trimmed(cell: Option<&str>) -> Option<&str> {
     }
 }
 
-fn parse_bool(value: &str) -> Option<bool> {
+const fn parse_bool(value: &str) -> Option<bool> {
     if value.eq_ignore_ascii_case("true") {
         Some(true)
     } else if value.eq_ignore_ascii_case("false") {

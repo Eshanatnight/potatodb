@@ -23,7 +23,8 @@ use crate::results::{CellKind, QueryResults, SortDirection, classify_cell};
 use crate::settings::{
     LayoutOrder, MAX_FONT_SIZE, MAX_PREVIEW_LIMIT, MIN_FONT_SIZE, MIN_PREVIEW_LIMIT, SettingsStore,
 };
-use crate::sql::{highlight_sql_job, should_execute_on_enter, strip_sql_comments};
+use crate::sql::{highlight_sql_job, should_execute_on_enter, sql_to_execute, strip_sql_comments};
+use crate::tabs::QueryTabs;
 use crate::theme::{Palette, ThemeChoice, apply_palette};
 use crate::worker::{DbCommand, DbEvent, DbHandle};
 
@@ -171,16 +172,10 @@ pub struct PotatoApp {
     focus: Focus,
     settings: SettingsStore,
     table_filter: String,
-    sql_input: String,
-    cursor_char: usize,
+    tabs: QueryTabs,
     pending: PendingUi,
-    results: QueryResults,
-    selected_row: Option<usize>,
-    results_h_scroll: usize,
     history: History,
     recent: RecentDatabases,
-    status: String,
-    elapsed: String,
     busy: bool,
     tables: Vec<String>,
     selected_table: usize,
@@ -242,24 +237,21 @@ impl PotatoApp {
             preview_limit,
         });
 
+        let mut tabs = QueryTabs::new();
+        tabs.active_mut().status = "Opening database…".to_string();
+
         Ok(Self {
             worker,
             focus: Focus::Query,
             settings,
             table_filter: String::new(),
-            sql_input: String::new(),
-            cursor_char: 0,
+            tabs,
             pending: PendingUi {
                 focus_query: true,
                 ..PendingUi::default()
             },
-            results: QueryResults::default(),
-            selected_row: None,
-            results_h_scroll: 0,
             history: History::load_default(),
             recent,
-            status: "Opening database…".to_string(),
-            elapsed: String::new(),
             busy: true,
             tables: Vec::new(),
             selected_table: 0,
@@ -316,6 +308,7 @@ impl PotatoApp {
                     self.handle_open_failed(&data_url, error);
                 }
                 DbEvent::QueryFinished {
+                    tab_id,
                     results,
                     status,
                     elapsed,
@@ -324,6 +317,7 @@ impl PotatoApp {
                     clear_schema_cache,
                 } => {
                     self.handle_query_finished(
+                        tab_id,
                         *results,
                         status,
                         elapsed,
@@ -349,21 +343,20 @@ impl PotatoApp {
         self.tables = tables;
         self.selected_table = 0;
         self.schema_cache.clear();
-        self.results = QueryResults::default();
-        self.selected_row = None;
-        self.results_h_scroll = 0;
+        self.tabs.clear_all_results();
         self.open_dialog.error = None;
         self.open_dialog.connecting = false;
         if self.modal == ModalKind::OpenDb {
             self.modal = ModalKind::None;
         }
         self.busy = has_tables;
-        self.status = if has_tables {
+        let active = self.tabs.active_mut();
+        active.status = if has_tables {
             "Loading…".to_string()
         } else {
             "Connected".to_string()
         };
-        self.elapsed.clear();
+        active.elapsed.clear();
         self.set_toast(format!("Opened {}", display_name(data_url)), false);
     }
 
@@ -376,13 +369,19 @@ impl PotatoApp {
             format!("Failed to open {data_url}: {error}")
         };
         self.open_dialog.error = Some(msg.clone());
-        self.status = "Open failed".to_string();
-        self.results = QueryResults::from_error(&msg);
+        let active = self.tabs.active_mut();
+        active.status = "Open failed".to_string();
+        active.results = QueryResults::from_error(&msg);
         self.set_toast("Failed to open database".to_string(), true);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors DbEvent::QueryFinished payload fields"
+    )]
     fn handle_query_finished(
         &mut self,
+        tab_id: Option<usize>,
         results: QueryResults,
         status: String,
         elapsed: String,
@@ -391,12 +390,21 @@ impl PotatoApp {
         clear_schema_cache: bool,
     ) {
         self.busy = false;
-        self.selected_row = (results.row_count() > 0).then_some(0);
-        self.pending.scroll_to_selected_row = self.selected_row.is_some();
-        self.results_h_scroll = 0;
-        self.results = results;
-        self.status = status;
-        self.elapsed = elapsed;
+        let is_active = tab_id.is_none() || tab_id == Some(self.tabs.active().id);
+        let selected_row = (results.row_count() > 0).then_some(0);
+        let target = if let Some(tab) = tab_id.and_then(|id| self.tabs.find_mut_by_id(id)) {
+            tab
+        } else {
+            self.tabs.active_mut()
+        };
+        target.selected_row = selected_row;
+        target.results_h_scroll = 0;
+        target.results = results;
+        target.status = status;
+        target.elapsed = elapsed;
+        if is_active {
+            self.pending.scroll_to_selected_row = selected_row.is_some();
+        }
         if let Some(msg) = toast {
             self.set_toast(msg, false);
         }
@@ -418,7 +426,7 @@ impl PotatoApp {
         self.open_dialog.error = None;
         self.open_dialog.connecting = true;
         self.busy = true;
-        self.status = format!("Opening {}…", display_name(&cfg.data_dir));
+        self.tabs.active_mut().status = format!("Opening {}…", display_name(&cfg.data_dir));
         let preview_limit = self.settings.get().preview_limit;
         self.worker.send(DbCommand::Open {
             config: cfg,
@@ -427,34 +435,59 @@ impl PotatoApp {
     }
 
     fn execute_current_input(&mut self) {
-        let raw = self.sql_input.clone();
-        if raw.trim().is_empty() {
+        let keep_sql = self.settings.get().keep_sql_after_run;
+        let (target_sql, tab_id) = {
+            let tab = self.tabs.active();
+            let chosen = sql_to_execute(&tab.sql_input, tab.cursor_char, tab.selection_chars)
+                .map(str::to_string);
+            (chosen, tab.id)
+        };
+        let Some(raw) = target_sql else {
             return;
-        }
+        };
         self.history.push(&raw);
-        self.sql_input.clear();
-        self.cursor_char = 0;
-        self.pending.cursor_char = Some(0);
+        if !keep_sql {
+            let tab = self.tabs.active_mut();
+            tab.sql_input.clear();
+            tab.cursor_char = 0;
+            tab.selection_chars = None;
+            self.pending.cursor_char = Some(0);
+        }
         self.completion = None;
 
         let sql = strip_sql_comments(&raw);
         if !sql.is_empty() {
-            self.dispatch_execute(sql);
+            self.dispatch_execute_for_tab(sql, tab_id);
         }
     }
 
     fn dispatch_execute(&mut self, sql: String) {
+        let tab_id = self.tabs.active().id;
+        self.dispatch_execute_for_tab(sql, tab_id);
+    }
+
+    fn dispatch_execute_for_tab(&mut self, sql: String, tab_id: usize) {
         self.busy = true;
-        self.status = "Running…".to_string();
-        self.worker.send(DbCommand::Execute(sql));
+        if let Some(tab) = self.tabs.find_mut_by_id(tab_id) {
+            tab.status = "Running…".to_string();
+        }
+        self.worker.send(DbCommand::Execute {
+            sql,
+            tab_id: Some(tab_id),
+        });
     }
 
     fn preview_selected_table(&mut self) {
         if let Some(name) = self.tables.get(self.selected_table).cloned() {
             self.busy = true;
-            self.status = "Loading…".to_string();
+            let tab_id = self.tabs.active().id;
+            self.tabs.active_mut().status = "Loading…".to_string();
             let limit = self.settings.get().preview_limit;
-            self.worker.send(DbCommand::PreviewTable { name, limit });
+            self.worker.send(DbCommand::PreviewTable {
+                name,
+                limit,
+                tab_id: Some(tab_id),
+            });
         }
     }
 
@@ -471,7 +504,7 @@ impl PotatoApp {
     }
 
     fn open_export_modal(&mut self, format: Option<ExportFormat>) {
-        if !self.results.has_tabular_data() {
+        if !self.tabs.active().results.has_tabular_data() {
             self.set_toast("No results to export".to_string(), false);
             return;
         }
@@ -483,11 +516,7 @@ impl PotatoApp {
     }
 
     fn clear_results(&mut self) {
-        self.results = QueryResults::default();
-        self.selected_row = None;
-        self.results_h_scroll = 0;
-        self.status.clear();
-        self.elapsed.clear();
+        self.tabs.active_mut().clear_results();
     }
 
     fn perform_export(&mut self) {
@@ -495,12 +524,13 @@ impl PotatoApp {
             .tables
             .get(self.selected_table)
             .map_or("table", String::as_str);
-        let content = format_export(&self.results, self.export_format, table);
+        let results = &self.tabs.active().results;
+        let content = format_export(results, self.export_format, table);
         match std::fs::write(&self.export_path, content) {
             Ok(()) => self.set_toast(
                 format!(
                     "Exported {} rows to {}",
-                    self.results.row_count(),
+                    results.row_count(),
                     self.export_path
                 ),
                 false,
@@ -518,14 +548,20 @@ impl PotatoApp {
             }
             comp.index = (comp.index + 1) % comp.candidates.len();
             let next = comp.candidates[comp.index].clone();
-            apply_completion_slice(&mut self.sql_input, comp, &next);
-            let new_char = byte_to_char_index(&self.sql_input, comp.end_byte);
-            self.cursor_char = new_char;
+            let tab = self.tabs.active_mut();
+            apply_completion_slice(&mut tab.sql_input, comp, &next);
+            let new_char = byte_to_char_index(&tab.sql_input, comp.end_byte);
+            tab.cursor_char = new_char;
             self.pending.cursor_char = Some(new_char);
             return;
         }
 
-        let (start_byte, prefix) = word_before_cursor(&self.sql_input, self.cursor_char);
+        let (start_byte, prefix, end_byte) = {
+            let tab = self.tabs.active();
+            let (start, pfx) = word_before_cursor(&tab.sql_input, tab.cursor_char);
+            let end = char_to_byte_index(&tab.sql_input, tab.cursor_char);
+            (start, pfx, end)
+        };
         if prefix.is_empty() {
             return;
         }
@@ -534,16 +570,16 @@ impl PotatoApp {
             return;
         }
         let first = candidates[0].clone();
-        let end_byte = char_to_byte_index(&self.sql_input, self.cursor_char);
         let mut comp = Completion {
             start_byte,
             end_byte,
             candidates,
             index: 0,
         };
-        apply_completion_slice(&mut self.sql_input, &mut comp, &first);
-        let new_char = byte_to_char_index(&self.sql_input, comp.end_byte);
-        self.cursor_char = new_char;
+        let tab = self.tabs.active_mut();
+        apply_completion_slice(&mut tab.sql_input, &mut comp, &first);
+        let new_char = byte_to_char_index(&tab.sql_input, comp.end_byte);
+        tab.cursor_char = new_char;
         self.pending.cursor_char = Some(new_char);
         self.completion = Some(comp);
     }
@@ -554,9 +590,10 @@ impl PotatoApp {
         };
         if let Some(choice) = comp.candidates.get(idx).cloned() {
             comp.index = idx;
-            apply_completion_slice(&mut self.sql_input, comp, &choice);
-            let new_char = byte_to_char_index(&self.sql_input, comp.end_byte);
-            self.cursor_char = new_char;
+            let tab = self.tabs.active_mut();
+            apply_completion_slice(&mut tab.sql_input, comp, &choice);
+            let new_char = byte_to_char_index(&tab.sql_input, comp.end_byte);
+            tab.cursor_char = new_char;
             self.pending.cursor_char = Some(new_char);
         }
         self.completion = None;
@@ -632,6 +669,9 @@ impl PotatoApp {
             self.modal = ModalKind::OpenDb;
             return;
         }
+        if self.handle_tab_shortcuts(ctx) {
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.completion = None;
             return;
@@ -661,6 +701,24 @@ impl PotatoApp {
         }
     }
 
+    fn handle_tab_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T)) {
+            self.tabs.add();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::W)) {
+            let active = self.tabs.active_index();
+            self.tabs.close(active);
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::CloseBracket)) {
+            self.tabs.next();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::OpenBracket)) {
+            self.tabs.prev();
+        } else {
+            return false;
+        }
+        self.completion = None;
+        self.pending.focus_query = true;
+        true
+    }
+
     fn handle_query_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
             self.trigger_tab_complete();
@@ -681,7 +739,7 @@ impl PotatoApp {
         }
 
         if self.settings.get().execute_on_semicolon_enter
-            && should_execute_on_enter(&self.sql_input)
+            && should_execute_on_enter(&self.tabs.active().sql_input)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
         {
             self.execute_current_input();
@@ -697,8 +755,10 @@ impl PotatoApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::W)) {
-            self.sql_input.clear();
-            self.cursor_char = 0;
+            let tab = self.tabs.active_mut();
+            tab.sql_input.clear();
+            tab.cursor_char = 0;
+            tab.selection_chars = None;
             self.pending.cursor_char = Some(0);
             self.completion = None;
             return;
@@ -708,29 +768,41 @@ impl PotatoApp {
             return;
         }
 
-        let cursor_byte = char_to_byte_index(&self.sql_input, self.cursor_char);
-        let on_first_line = !self.sql_input[..cursor_byte].contains('\n');
-        let on_last_line = !self.sql_input[cursor_byte..].contains('\n');
+        let (on_first_line, on_last_line) = {
+            let tab = self.tabs.active();
+            let cursor_byte = char_to_byte_index(&tab.sql_input, tab.cursor_char);
+            (
+                !tab.sql_input[..cursor_byte].contains('\n'),
+                !tab.sql_input[cursor_byte..].contains('\n'),
+            )
+        };
 
         if on_first_line && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
             if let Some(entry) = self.history.previous().map(str::to_string) {
-                self.cursor_char = entry.chars().count();
-                self.sql_input = entry;
-                self.pending.cursor_char = Some(self.cursor_char);
+                let len = entry.chars().count();
+                let tab = self.tabs.active_mut();
+                tab.cursor_char = len;
+                tab.sql_input = entry;
+                tab.selection_chars = None;
+                self.pending.cursor_char = Some(len);
                 self.completion = None;
             }
         } else if on_last_line && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
         {
             match self.history.next_entry() {
                 HistoryStep::Entry(entry) => {
-                    self.sql_input = entry.to_string();
-                    self.cursor_char = 0;
+                    let tab = self.tabs.active_mut();
+                    tab.sql_input = entry.to_string();
+                    tab.cursor_char = 0;
+                    tab.selection_chars = None;
                     self.pending.cursor_char = Some(0);
                     self.completion = None;
                 }
                 HistoryStep::Cleared => {
-                    self.sql_input.clear();
-                    self.cursor_char = 0;
+                    let tab = self.tabs.active_mut();
+                    tab.sql_input.clear();
+                    tab.cursor_char = 0;
+                    tab.selection_chars = None;
                     self.pending.cursor_char = Some(0);
                     self.completion = None;
                 }
@@ -740,23 +812,27 @@ impl PotatoApp {
     }
 
     fn clear_to_line_start(&mut self) {
-        let cursor_byte = char_to_byte_index(&self.sql_input, self.cursor_char);
-        let line_start = self.sql_input[..cursor_byte]
+        let tab = self.tabs.active_mut();
+        let cursor_byte = char_to_byte_index(&tab.sql_input, tab.cursor_char);
+        let line_start = tab.sql_input[..cursor_byte]
             .rfind('\n')
             .map_or(0, |i| i + 1);
-        self.sql_input.replace_range(line_start..cursor_byte, "");
-        self.cursor_char = byte_to_char_index(&self.sql_input, line_start);
-        self.pending.cursor_char = Some(self.cursor_char);
+        tab.sql_input.replace_range(line_start..cursor_byte, "");
+        tab.cursor_char = byte_to_char_index(&tab.sql_input, line_start);
+        tab.selection_chars = None;
+        self.pending.cursor_char = Some(tab.cursor_char);
         self.completion = None;
     }
 
     fn clear_to_line_end(&mut self) {
-        let cursor_byte = char_to_byte_index(&self.sql_input, self.cursor_char);
-        let line_end = self.sql_input[cursor_byte..]
+        let tab = self.tabs.active_mut();
+        let cursor_byte = char_to_byte_index(&tab.sql_input, tab.cursor_char);
+        let line_end = tab.sql_input[cursor_byte..]
             .find('\n')
-            .map_or(self.sql_input.len(), |i| cursor_byte + i);
-        self.sql_input.replace_range(cursor_byte..line_end, "");
-        self.pending.cursor_char = Some(self.cursor_char);
+            .map_or(tab.sql_input.len(), |i| cursor_byte + i);
+        tab.sql_input.replace_range(cursor_byte..line_end, "");
+        tab.selection_chars = None;
+        self.pending.cursor_char = Some(tab.cursor_char);
         self.completion = None;
     }
 
@@ -784,7 +860,8 @@ impl PotatoApp {
     }
 
     fn handle_results_shortcuts(&mut self, ctx: &egui::Context) {
-        let row_count = self.results.row_count();
+        let tab = self.tabs.active_mut();
+        let row_count = tab.results.row_count();
         if row_count == 0 {
             return;
         }
@@ -793,28 +870,28 @@ impl PotatoApp {
         let mut moved = false;
 
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-            self.selected_row = Some(self.selected_row.unwrap_or(0).saturating_sub(1));
+            tab.selected_row = Some(tab.selected_row.unwrap_or(0).saturating_sub(1));
             moved = true;
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-            self.selected_row = Some(self.selected_row.map_or(0, |r| (r + 1).min(max_row)));
+            tab.selected_row = Some(tab.selected_row.map_or(0, |r| (r + 1).min(max_row)));
             moved = true;
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
-            self.selected_row = Some(self.selected_row.unwrap_or(0).saturating_sub(page));
+            tab.selected_row = Some(tab.selected_row.unwrap_or(0).saturating_sub(page));
             moved = true;
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
-            self.selected_row = Some(self.selected_row.map_or(0, |r| (r + page).min(max_row)));
+            tab.selected_row = Some(tab.selected_row.map_or(0, |r| (r + page).min(max_row)));
             moved = true;
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
-            self.selected_row = Some(0);
+            tab.selected_row = Some(0);
             moved = true;
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
-            self.selected_row = Some(max_row);
+            tab.selected_row = Some(max_row);
             moved = true;
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
-            self.results_h_scroll = self.results_h_scroll.saturating_sub(1);
+            tab.results_h_scroll = tab.results_h_scroll.saturating_sub(1);
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
-            let max_col = self.results.headers.len().saturating_sub(1);
-            self.results_h_scroll = (self.results_h_scroll + 1).min(max_col);
+            let max_col = tab.results.headers.len().saturating_sub(1);
+            tab.results_h_scroll = (tab.results_h_scroll + 1).min(max_col);
         }
 
         if moved {
@@ -963,24 +1040,27 @@ impl PotatoApp {
                     if let Some(toast) = &self.toast {
                         let color = if toast.is_error { p.error } else { p.success };
                         ui.label(RichText::new(&toast.message).color(color).size(11.5));
-                    } else if !self.status.is_empty() {
-                        let text = if self.elapsed.is_empty() {
-                            self.status.clone()
-                        } else {
-                            format!("{} · {}", self.status, self.elapsed)
-                        };
-                        ui.label(RichText::new(text).color(p.subtext0).size(11.5));
+                    } else {
+                        let active = self.tabs.active();
+                        if !active.status.is_empty() {
+                            let text = if active.elapsed.is_empty() {
+                                active.status.clone()
+                            } else {
+                                format!("{} · {}", active.status, active.elapsed)
+                            };
+                            ui.label(RichText::new(text).color(p.subtext0).size(11.5));
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let hint = if cfg!(target_os = "macos") {
-                            "F1 Help · ⌘O Open · ⌘S Export"
+                            "F1 Help · ⌘T New Tab · ⌘O Open · ⌘S Export"
                         } else {
-                            "F1 Help · Ctrl+O Open · Ctrl+S Export"
+                            "F1 Help · Ctrl+T New Tab · Ctrl+O Open · Ctrl+S Export"
                         };
                         ui.label(RichText::new(hint).color(p.overlay0).size(11.0));
 
-                        if self.results.has_tabular_data() {
+                        if self.tabs.active().results.has_tabular_data() {
                             ui.add_space(10.0);
                             ui.label(RichText::new("·").color(p.border).size(11.0));
                             for (i, fmt) in ExportFormat::ALL.iter().rev().enumerate() {
@@ -1175,24 +1255,41 @@ impl PotatoApp {
 
         let resp = panel
             .resizable(true)
-            .default_size(148.0)
-            .min_size(100.0)
-            .max_size(360.0)
+            .default_size(174.0)
+            .min_size(120.0)
+            .max_size(380.0)
             .show_separator_line(false)
             .frame(frame)
             .show(ui, |ui| {
+                self.draw_tab_bar(ui, p);
+                ui.add_space(6.0);
+
                 let editor_h = (ui.available_height() - 34.0).max(48.0);
                 self.draw_sql_editor(ui, p, editor_h);
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    let has_selection = self
+                        .tabs
+                        .active()
+                        .selection_chars
+                        .is_some_and(|(a, b)| a != b);
+                    if has_selection {
+                        ui.label(
+                            RichText::new("Selection active")
+                                .color(p.accent1)
+                                .size(11.0),
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let run_label = if cfg!(target_os = "macos") {
+                        let run_label = if has_selection {
+                            "Run sel"
+                        } else if cfg!(target_os = "macos") {
                             "Run ⌘↵"
                         } else {
                             "Run Ctrl↵"
                         };
-                        let can_run = !self.sql_input.trim().is_empty() && !self.busy;
+                        let can_run = !self.tabs.active().sql_input.trim().is_empty() && !self.busy;
                         let run_btn = egui::Button::new(
                             RichText::new(run_label).color(p.run_fg).strong().size(12.5),
                         )
@@ -1207,18 +1304,21 @@ impl PotatoApp {
 
                         if ui
                             .add_enabled(can_run, run_btn)
-                            .on_hover_text("Execute query (F5 / ;+Enter)")
+                            .on_hover_text(
+                                "Execute selection or statement under cursor (F5 / ;+Enter)",
+                            )
                             .clicked()
                         {
                             self.execute_current_input();
                         }
 
-                        if !self.elapsed.is_empty() {
+                        let elapsed = self.tabs.active().elapsed.clone();
+                        if !elapsed.is_empty() {
                             ui.add_space(4.0);
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(&self.elapsed)
+                                        RichText::new(&elapsed)
                                             .color(p.subtext0)
                                             .monospace()
                                             .size(11.5),
@@ -1248,6 +1348,98 @@ impl PotatoApp {
         self.query_rect = rect;
     }
 
+    fn draw_tab_bar(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let mut select_idx = None;
+        let mut close_idx = None;
+        let mut add_tab = false;
+        let active_idx = self.tabs.active_index();
+        let tab_count = self.tabs.len();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ScrollArea::horizontal()
+                .id_salt("query_tabs_scroll")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (idx, tab) in self.tabs.as_slice().iter().enumerate() {
+                            let is_active = idx == active_idx;
+                            Frame::NONE
+                                .fill(if is_active {
+                                    p.surface0
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if is_active {
+                                        p.border
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let label_resp = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(&tab.title)
+                                                    .color(if is_active {
+                                                        p.text
+                                                    } else {
+                                                        p.subtext0
+                                                    })
+                                                    .size(11.5),
+                                            )
+                                            .frame(false),
+                                        );
+                                        if label_resp.clicked() {
+                                            select_idx = Some(idx);
+                                        }
+                                        if tab_count > 1
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .color(p.overlay0)
+                                                            .size(11.5),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Close tab")
+                                                .clicked()
+                                        {
+                                            close_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
+                        if ghost_button(ui, "+", p.subtext0, 13.0)
+                            .on_hover_text("New query tab (Ctrl/Cmd+T)")
+                            .clicked()
+                        {
+                            add_tab = true;
+                        }
+                    });
+                });
+        });
+
+        if let Some(idx) = close_idx {
+            self.tabs.close(idx);
+            self.completion = None;
+            self.pending.focus_query = true;
+        } else if let Some(idx) = select_idx {
+            self.tabs.select(idx);
+            self.completion = None;
+            self.pending.focus_query = true;
+        } else if add_tab {
+            self.tabs.add();
+            self.completion = None;
+            self.pending.focus_query = true;
+        }
+    }
+
     fn draw_sql_editor(&mut self, ui: &mut egui::Ui, p: Palette, height: f32) {
         let font_size = self.settings.get().font_size;
         let font_id = FontId::monospace(font_size);
@@ -1256,9 +1448,11 @@ impl PotatoApp {
             ui.ctx().fonts_mut(|f| f.layout_job(job))
         };
 
-        let editor_id = Id::unique(QUERY_EDITOR_ID);
+        let active_id = self.tabs.active().id;
+        let editor_id = Id::unique(format!("{QUERY_EDITOR_ID}_{active_id}"));
+        let tab = self.tabs.active_mut();
         let line_count =
-            self.sql_input.lines().count().max(1) + usize::from(self.sql_input.ends_with('\n'));
+            tab.sql_input.lines().count().max(1) + usize::from(tab.sql_input.ends_with('\n'));
         let gutter_text = (1..=line_count)
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
@@ -1276,7 +1470,7 @@ impl PotatoApp {
                                 .color(p.overlay0),
                         );
                         ui.add_space(6.0);
-                        let mut output = TextEdit::multiline(&mut self.sql_input)
+                        let mut output = TextEdit::multiline(&mut tab.sql_input)
                             .id(editor_id)
                             .frame(Frame::NONE)
                             .desired_width(f32::INFINITY)
@@ -1288,12 +1482,17 @@ impl PotatoApp {
                             .show(ui);
 
                         if let Some(target_char) = self.pending.cursor_char.take() {
-                            let clamped = target_char.min(self.sql_input.chars().count());
+                            let clamped = target_char.min(tab.sql_input.chars().count());
                             let range = CCursorRange::one(CCursor::new(clamped));
                             output.state.cursor.set_char_range(Some(range));
                             output.state.store(ui.ctx(), editor_id);
+                            tab.cursor_char = clamped;
+                            tab.selection_chars = None;
                         } else if let Some(range) = output.state.cursor.char_range() {
-                            self.cursor_char = range.primary.index.into();
+                            let a: usize = range.secondary.index.into();
+                            let b: usize = range.primary.index.into();
+                            tab.cursor_char = b;
+                            tab.selection_chars = (a != b).then_some((a, b));
                         }
 
                         if self.pending.focus_query {
@@ -1321,7 +1520,7 @@ impl PotatoApp {
             .inner_margin(Margin::symmetric(0, 0));
 
         let resp = CentralPanel::default().frame(frame).show(ui, |ui| {
-            let row_count = self.results.row_count();
+            let row_count = self.tabs.active().results.row_count();
 
             // Subtle header row (`users · 4 rows` + ghost Export button).
             Frame::NONE
@@ -1356,8 +1555,8 @@ impl PotatoApp {
             ui.painter()
                 .hline(h_rect.x_range(), h_rect.top(), Stroke::new(1.0, p.border));
 
-            if let Some(msg) = &self.results.message {
-                let color = if self.results.is_error {
+            if let Some(msg) = &self.tabs.active().results.message {
+                let color = if self.tabs.active().results.is_error {
                     p.error
                 } else {
                     p.success
@@ -1374,7 +1573,7 @@ impl PotatoApp {
                 return;
             }
 
-            if self.results.is_empty() {
+            if self.tabs.active().results.is_empty() {
                 Frame::NONE
                     .inner_margin(Margin::symmetric(16, 18))
                     .show(ui, |ui| {
@@ -1397,125 +1596,31 @@ impl PotatoApp {
     }
 
     fn draw_results_table(&mut self, ui: &mut egui::Ui, p: Palette, row_count: usize) {
-        let h_skip = self
+        let tab = self.tabs.active_mut();
+        let h_skip = tab
             .results_h_scroll
-            .min(self.results.headers.len().saturating_sub(1));
-        let visible_headers = &self.results.headers[h_skip..];
-        let visible_widths = &self.results.column_char_widths[h_skip..];
-        let visible_numeric = &self.results.numeric_columns[h_skip..];
-
-        let active_sort = self.results.sort();
-        let mut clicked_col = None;
-        let mut clicked_row = None;
+            .min(tab.results.headers.len().saturating_sub(1));
         let scroll_row = if self.pending.scroll_to_selected_row {
             self.pending.scroll_to_selected_row = false;
-            self.selected_row
+            tab.selected_row
         } else {
             None
         };
-
-        ScrollArea::horizontal()
-            .id_salt("results_h_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let mut builder = TableBuilder::new(ui)
-                    .id_salt("results_table")
-                    .striped(false)
-                    .resizable(true)
-                    .sense(Sense::click())
-                    .cell_layout(Layout::left_to_right(Align::Center));
-
-                for &char_w in visible_widths {
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "column width heuristic in logical pixels"
-                    )]
-                    let px = (char_w.clamp(4, 48) as f32).mul_add(8.6, 36.0);
-                    builder = builder.column(Column::initial(px).at_least(64.0).clip(true));
-                }
-
-                if let Some(row_idx) = scroll_row {
-                    builder = builder.scroll_to_row(row_idx, None);
-                }
-
-                builder
-                    .header(HEADER_HEIGHT, |mut header| {
-                        for (col_idx, col_name) in visible_headers.iter().enumerate() {
-                            let abs_col = h_skip + col_idx;
-                            let is_num = visible_numeric.get(col_idx).copied().unwrap_or(false);
-                            let sort_dir = active_sort
-                                .filter(|s| s.column == abs_col)
-                                .map(|s| s.direction);
-                            let (_, header_resp) = header
-                                .col(|ui| draw_header_cell(ui, col_name, is_num, sort_dir, p));
-                            let tooltip = match sort_dir {
-                                None => "Click to sort ascending",
-                                Some(SortDirection::Ascending) => "Click to sort descending",
-                                Some(SortDirection::Descending) => "Click to clear sort",
-                            };
-                            if header_resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(tooltip)
-                                .clicked()
-                            {
-                                clicked_col = Some(abs_col);
-                            }
-                        }
-                    })
-                    .body(|body| {
-                        body.rows(ROW_HEIGHT, row_count, |mut row| {
-                            let row_idx = row.index();
-                            let is_selected = self.selected_row == Some(row_idx);
-
-                            if let Some(data_row) = self.results.row(row_idx) {
-                                for (col_idx, val) in data_row.iter().skip(h_skip).enumerate() {
-                                    let is_num =
-                                        visible_numeric.get(col_idx).copied().unwrap_or(false);
-                                    let (_, cell_resp) = row.col(|ui| {
-                                        let rect = ui.max_rect();
-                                        if is_selected {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                CornerRadius::ZERO,
-                                                p.surface0,
-                                            );
-                                        }
-                                        ui.painter().hline(
-                                            rect.x_range(),
-                                            rect.bottom(),
-                                            Stroke::new(1.0, p.border.gamma_multiply(0.7)),
-                                        );
-                                        let layout = if is_num {
-                                            Layout::right_to_left(Align::Center)
-                                        } else {
-                                            Layout::left_to_right(Align::Center)
-                                        };
-                                        ui.with_layout(layout, |ui| {
-                                            ui.add_space(12.0);
-                                            draw_cell(ui, val, p);
-                                        });
-                                    });
-                                    if cell_resp.clicked() {
-                                        clicked_row = Some(row_idx);
-                                    }
-                                }
-                            }
-                        });
-                    });
-            });
+        let (clicked_col, clicked_row) =
+            render_results_table(ui, tab, h_skip, scroll_row, p, row_count);
 
         if let Some(col) = clicked_col {
-            let selected_raw = self
+            let selected_raw = tab
                 .selected_row
-                .and_then(|idx| self.results.raw_row_index(idx));
-            self.results.toggle_sort(col);
+                .and_then(|idx| tab.results.raw_row_index(idx));
+            tab.results.toggle_sort(col);
             if let Some(raw_idx) = selected_raw {
-                self.selected_row = self.results.display_row_index(raw_idx);
-                self.pending.scroll_to_selected_row = self.selected_row.is_some();
+                tab.selected_row = tab.results.display_row_index(raw_idx);
+                self.pending.scroll_to_selected_row = tab.selected_row.is_some();
             }
             self.focus = Focus::Results;
         } else if let Some(idx) = clicked_row {
-            self.selected_row = Some(idx);
+            tab.selected_row = Some(idx);
             self.focus = Focus::Results;
         }
     }
@@ -1722,6 +1827,9 @@ impl PotatoApp {
                             ("⌘O / Ctrl+O", "Open database"),
                             ("⌘, / Ctrl+,", "Settings"),
                             ("⌘B / Ctrl+B", "Toggle sidebar"),
+                            ("⌘T / Ctrl+T", "New query tab"),
+                            ("⌘⇧W / Ctrl+⇧W", "Close query tab"),
+                            ("⌘[ / ⌘]", "Previous / next tab"),
                             ("⌘S / Ctrl+S", "Export results"),
                             ("⌘L / Ctrl+L", "Clear results"),
                             ("F1 / ?", "Toggle help"),
@@ -2179,6 +2287,111 @@ fn draw_s3_fields(ui: &mut egui::Ui, dialog: &mut OpenDbDialog, p: Palette) {
         });
 }
 
+fn render_results_table(
+    ui: &mut egui::Ui,
+    tab: &crate::tabs::QueryTab,
+    h_skip: usize,
+    scroll_row: Option<usize>,
+    p: Palette,
+    row_count: usize,
+) -> (Option<usize>, Option<usize>) {
+    let visible_headers = &tab.results.headers[h_skip..];
+    let visible_widths = &tab.results.column_char_widths[h_skip..];
+    let visible_numeric = &tab.results.numeric_columns[h_skip..];
+    let active_sort = tab.results.sort();
+    let mut clicked_col = None;
+    let mut clicked_row = None;
+
+    ScrollArea::horizontal()
+        .id_salt("results_h_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut builder = TableBuilder::new(ui)
+                .id_salt("results_table")
+                .striped(false)
+                .resizable(true)
+                .sense(Sense::click())
+                .cell_layout(Layout::left_to_right(Align::Center));
+
+            for &char_w in visible_widths {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "column width heuristic in logical pixels"
+                )]
+                let px = (char_w.clamp(4, 48) as f32).mul_add(8.6, 36.0);
+                builder = builder.column(Column::initial(px).at_least(64.0).clip(true));
+            }
+            if let Some(row_idx) = scroll_row {
+                builder = builder.scroll_to_row(row_idx, None);
+            }
+
+            builder
+                .header(HEADER_HEIGHT, |mut header| {
+                    for (col_idx, col_name) in visible_headers.iter().enumerate() {
+                        let abs_col = h_skip + col_idx;
+                        let is_num = visible_numeric.get(col_idx).copied().unwrap_or(false);
+                        let sort_dir = active_sort
+                            .filter(|s| s.column == abs_col)
+                            .map(|s| s.direction);
+                        let (_, header_resp) =
+                            header.col(|ui| draw_header_cell(ui, col_name, is_num, sort_dir, p));
+                        let tooltip = match sort_dir {
+                            None => "Click to sort ascending",
+                            Some(SortDirection::Ascending) => "Click to sort descending",
+                            Some(SortDirection::Descending) => "Click to clear sort",
+                        };
+                        if header_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tooltip)
+                            .clicked()
+                        {
+                            clicked_col = Some(abs_col);
+                        }
+                    }
+                })
+                .body(|body| {
+                    body.rows(ROW_HEIGHT, row_count, |mut row| {
+                        let row_idx = row.index();
+                        let is_selected = tab.selected_row == Some(row_idx);
+                        if let Some(data_row) = tab.results.row(row_idx) {
+                            for (col_idx, val) in data_row.iter().skip(h_skip).enumerate() {
+                                let is_num = visible_numeric.get(col_idx).copied().unwrap_or(false);
+                                let (_, cell_resp) = row.col(|ui| {
+                                    let rect = ui.max_rect();
+                                    if is_selected {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::ZERO,
+                                            p.surface0,
+                                        );
+                                    }
+                                    ui.painter().hline(
+                                        rect.x_range(),
+                                        rect.bottom(),
+                                        Stroke::new(1.0, p.border.gamma_multiply(0.7)),
+                                    );
+                                    let layout = if is_num {
+                                        Layout::right_to_left(Align::Center)
+                                    } else {
+                                        Layout::left_to_right(Align::Center)
+                                    };
+                                    ui.with_layout(layout, |ui| {
+                                        ui.add_space(12.0);
+                                        draw_cell(ui, val, p);
+                                    });
+                                });
+                                if cell_resp.clicked() {
+                                    clicked_row = Some(row_idx);
+                                }
+                            }
+                        }
+                    });
+                });
+        });
+
+    (clicked_col, clicked_row)
+}
+
 fn draw_header_cell(
     ui: &mut egui::Ui,
     col_name: &str,
@@ -2431,6 +2644,13 @@ fn draw_query_settings(
         .checkbox(
             &mut settings.execute_on_semicolon_enter,
             "Run query when pressing Enter after ';'",
+        )
+        .changed();
+
+    changed |= ui
+        .checkbox(
+            &mut settings.keep_sql_after_run,
+            "Keep SQL in editor after running",
         )
         .changed();
 
