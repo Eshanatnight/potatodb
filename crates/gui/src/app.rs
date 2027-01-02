@@ -15,11 +15,11 @@ use crate::completion::{
 };
 use crate::connection::{ConnectionConfig, ConnectionMode};
 use crate::error::Error;
-use crate::export::{ExportFormat, format_export, replace_extension};
+use crate::export::{ExportFormat, replace_extension, write_export};
 use crate::fonts::install_fonts;
 use crate::history::{History, HistoryStep};
 use crate::recent::{RecentDatabases, display_name, display_subtitle};
-use crate::results::{CellKind, QueryResults, SortDirection, classify_cell};
+use crate::results::{CellKind, QueryResults, SortDirection};
 use crate::settings::{
     LayoutOrder, MAX_FONT_SIZE, MAX_PREVIEW_LIMIT, MIN_FONT_SIZE, MIN_PREVIEW_LIMIT, SettingsStore,
 };
@@ -521,12 +521,16 @@ impl PotatoApp {
 
     fn perform_export(&mut self) {
         let table = self
-            .tables
-            .get(self.selected_table)
-            .map_or("table", String::as_str);
+            .tabs
+            .active()
+            .results
+            .title
+            .as_deref()
+            .or_else(|| self.tables.get(self.selected_table).map(String::as_str))
+            .unwrap_or("table");
         let results = &self.tabs.active().results;
-        let content = format_export(results, self.export_format, table);
-        match std::fs::write(&self.export_path, content) {
+        let path = std::path::Path::new(&self.export_path);
+        match write_export(results, self.export_format, table, path) {
             Ok(()) => self.set_toast(
                 format!(
                     "Exported {} rows to {}",
@@ -1529,9 +1533,12 @@ impl PotatoApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let name = self
-                            .tables
-                            .get(self.selected_table)
-                            .map_or("Results", String::as_str);
+                            .tabs
+                            .active()
+                            .results
+                            .title
+                            .as_deref()
+                            .unwrap_or("Results");
                         ui.label(RichText::new(name).color(p.text).strong().size(13.5));
                         if row_count > 0 {
                             ui.label(
@@ -2333,13 +2340,11 @@ fn render_results_table(
                         let sort_dir = active_sort
                             .filter(|s| s.column == abs_col)
                             .map(|s| s.direction);
-                        let (_, header_resp) =
-                            header.col(|ui| draw_header_cell(ui, col_name, is_num, sort_dir, p));
-                        let tooltip = match sort_dir {
-                            None => "Click to sort ascending",
-                            Some(SortDirection::Ascending) => "Click to sort descending",
-                            Some(SortDirection::Descending) => "Click to clear sort",
-                        };
+                        let col_type = tab.results.column_type(abs_col);
+                        let (_, header_resp) = header.col(|ui| {
+                            draw_header_cell(ui, col_name, col_type, is_num, sort_dir, p);
+                        });
+                        let tooltip = header_tooltip(col_name, col_type, sort_dir);
                         if header_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(tooltip)
@@ -2377,7 +2382,9 @@ fn render_results_table(
                                     };
                                     ui.with_layout(layout, |ui| {
                                         ui.add_space(12.0);
-                                        draw_cell(ui, val, p);
+                                        let abs_col = h_skip + col_idx;
+                                        let kind = tab.results.cell_kind_at(row_idx, abs_col, val);
+                                        draw_cell(ui, val, kind, p);
                                     });
                                 });
                                 if cell_resp.clicked() {
@@ -2392,9 +2399,26 @@ fn render_results_table(
     (clicked_col, clicked_row)
 }
 
+fn header_tooltip(
+    col_name: &str,
+    col_type: Option<&str>,
+    sort_dir: Option<SortDirection>,
+) -> String {
+    let action = match sort_dir {
+        None => "Click to sort ascending",
+        Some(SortDirection::Ascending) => "Click to sort descending",
+        Some(SortDirection::Descending) => "Click to clear sort",
+    };
+    col_type.map_or_else(
+        || action.to_string(),
+        |ty| format!("{col_name}: {ty}\n{action}"),
+    )
+}
+
 fn draw_header_cell(
     ui: &mut egui::Ui,
     col_name: &str,
+    col_type: Option<&str>,
     is_num: bool,
     sort_dir: Option<SortDirection>,
     p: Palette,
@@ -2440,11 +2464,19 @@ fn draw_header_cell(
                 ui.add_space(4.0);
             }
             ui.label(name_text);
+            if let Some(ty) = col_type {
+                ui.add_space(4.0);
+                ui.label(RichText::new(ty).color(p.overlay0).monospace().size(9.5));
+            }
         });
     } else {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.add_space(12.0);
             ui.label(name_text);
+            if let Some(ty) = col_type {
+                ui.add_space(4.0);
+                ui.label(RichText::new(ty).color(p.overlay0).monospace().size(9.5));
+            }
             if let Some(dir) = sort_dir {
                 ui.add_space(4.0);
                 ui.label(RichText::new(dir.indicator()).color(p.accent1).size(10.0));
@@ -2684,8 +2716,8 @@ fn secondary_button_compact(ui: &mut egui::Ui, label: &str, p: Palette) -> egui:
     )
 }
 
-fn draw_cell(ui: &mut egui::Ui, value: &str, p: Palette) {
-    match classify_cell(value) {
+fn draw_cell(ui: &mut egui::Ui, value: &str, kind: CellKind, p: Palette) {
+    match kind {
         CellKind::Null => {
             ui.label(
                 RichText::new(value)

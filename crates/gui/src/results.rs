@@ -2,8 +2,44 @@
 
 use std::cmp::Ordering;
 
+use arrow::array::UInt64Array;
+use arrow::compute::{concat_batches, take};
+use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
+
+/// Coarse logical column type derived from the Arrow schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    Integer,
+    Float,
+    Bool,
+    Text,
+}
+
+impl ColumnKind {
+    /// Classifies an Arrow [`DataType`] into a coarse display/export category.
+    #[must_use]
+    pub const fn from_arrow(dt: &DataType) -> Self {
+        match dt {
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64 => Self::Integer,
+            DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _) => Self::Float,
+            DataType::Boolean => Self::Bool,
+            _ => Self::Text,
+        }
+    }
+}
 
 /// Display classification of a cell value for syntax-like cell coloring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,8 +101,18 @@ pub fn classify_cell(value: &str) -> CellKind {
 /// Materialized tabular query result or status/error message.
 #[derive(Debug, Clone, Default)]
 pub struct QueryResults {
+    /// Optional human-readable label for the source of these results (e.g. table name or SQL verb).
+    pub title: Option<String>,
     pub headers: Vec<String>,
+    /// Formatted Arrow type names parallel to `headers`.
+    pub column_types: Vec<String>,
+    /// Coarse column kinds parallel to `headers` for typed exports and formatting.
+    pub column_kinds: Vec<ColumnKind>,
     pub rows: Vec<Vec<String>>,
+    /// True where the original Arrow cell was SQL `NULL`, parallel to `rows`.
+    pub null_mask: Vec<Vec<bool>>,
+    /// Original Arrow record batches retained for lossless Parquet export.
+    pub batches: Vec<RecordBatch>,
     /// Character width estimates per column (header and sampled values).
     pub column_char_widths: Vec<usize>,
     /// True when every non-null value in the column is numeric.
@@ -79,22 +125,36 @@ pub struct QueryResults {
 }
 
 impl QueryResults {
-    /// Converts Arrow record batches into display strings.
+    /// Converts Arrow record batches into display strings while retaining schema and null metadata.
     #[must_use]
     pub fn from_batches(batches: &[RecordBatch]) -> Self {
         if batches.is_empty() || batches.iter().all(|b| b.num_rows() == 0) {
-            let headers: Vec<String> = batches.first().map_or_default(|b| {
-                b.schema()
-                    .fields()
+            let (headers, column_types, column_kinds) = batches.first().map_or_default(|b| {
+                let fields = b.schema().fields().clone();
+                let headers = fields.iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+                let types = fields
                     .iter()
-                    .map(|f| f.name().clone())
-                    .collect()
+                    .map(|f| format_data_type(f.data_type()))
+                    .collect::<Vec<_>>();
+                let kinds = fields
+                    .iter()
+                    .map(|f| ColumnKind::from_arrow(f.data_type()))
+                    .collect::<Vec<_>>();
+                (headers, types, kinds)
             });
             let widths = headers.iter().map(String::len).collect();
-            let numeric_columns = vec![false; headers.len()];
+            let numeric_columns = column_kinds
+                .iter()
+                .map(|k| matches!(k, ColumnKind::Integer | ColumnKind::Float))
+                .collect();
             return Self {
+                title: None,
                 headers,
+                column_types,
+                column_kinds,
                 rows: Vec::new(),
+                null_mask: Vec::new(),
+                batches: batches.to_vec(),
                 column_char_widths: widths,
                 numeric_columns,
                 row_order: Vec::new(),
@@ -106,9 +166,20 @@ impl QueryResults {
 
         let schema = batches[0].schema();
         let headers: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+        let column_types: Vec<String> = schema
+            .fields()
+            .iter()
+            .map(|f| format_data_type(f.data_type()))
+            .collect();
+        let column_kinds: Vec<ColumnKind> = schema
+            .fields()
+            .iter()
+            .map(|f| ColumnKind::from_arrow(f.data_type()))
+            .collect();
         let num_cols = headers.len();
         let mut widths: Vec<usize> = headers.iter().map(String::len).collect();
         let mut rows = Vec::new();
+        let mut null_mask = Vec::new();
         let fmt_opts = FormatOptions::default();
 
         for batch in batches {
@@ -120,19 +191,35 @@ impl QueryResults {
             }
             for row_idx in 0..batch.num_rows() {
                 let mut row = Vec::with_capacity(num_cols);
+                let mut nulls = Vec::with_capacity(num_cols);
                 for (col_idx, fmt) in formatters.iter().enumerate() {
-                    let val = fmt.value(row_idx).to_string();
+                    let is_null = batch.column(col_idx).is_null(row_idx);
+                    let val = if is_null {
+                        "NULL".to_string()
+                    } else {
+                        fmt.value(row_idx).to_string()
+                    };
                     widths[col_idx] = widths[col_idx].max(val.chars().count());
                     row.push(val);
+                    nulls.push(is_null);
                 }
                 rows.push(row);
+                null_mask.push(nulls);
             }
         }
 
-        let numeric_columns = detect_numeric_columns(num_cols, &rows);
+        let numeric_columns = column_kinds
+            .iter()
+            .map(|k| matches!(k, ColumnKind::Integer | ColumnKind::Float))
+            .collect();
         Self {
+            title: None,
             headers,
+            column_types,
+            column_kinds,
             rows,
+            null_mask,
+            batches: batches.to_vec(),
             column_char_widths: widths,
             numeric_columns,
             row_order: Vec::new(),
@@ -140,6 +227,13 @@ impl QueryResults {
             message: None,
             is_error: false,
         }
+    }
+
+    /// Attaches a display title describing the origin of these results.
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
     }
 
     /// Constructs a table directly from headers and rows.
@@ -159,9 +253,24 @@ impl QueryResults {
             })
             .collect();
         let numeric_columns = detect_numeric_columns(headers.len(), &rows);
+        let column_kinds = (0..headers.len())
+            .map(|col| match detect_sort_kind(&rows, col) {
+                SortKind::Integer => ColumnKind::Integer,
+                SortKind::Float => ColumnKind::Float,
+                SortKind::Bool => ColumnKind::Bool,
+                SortKind::Text => ColumnKind::Text,
+            })
+            .collect();
+        let column_types = vec!["text".to_string(); headers.len()];
+        let null_mask = vec![vec![false; headers.len()]; rows.len()];
         Self {
+            title: None,
             headers,
+            column_types,
+            column_kinds,
             rows,
+            null_mask,
+            batches: Vec::new(),
             column_char_widths: widths,
             numeric_columns,
             row_order: Vec::new(),
@@ -175,8 +284,13 @@ impl QueryResults {
     #[must_use]
     pub const fn from_message(msg: String) -> Self {
         Self {
+            title: None,
             headers: Vec::new(),
+            column_types: Vec::new(),
+            column_kinds: Vec::new(),
             rows: Vec::new(),
+            null_mask: Vec::new(),
+            batches: Vec::new(),
             column_char_widths: Vec::new(),
             numeric_columns: Vec::new(),
             row_order: Vec::new(),
@@ -190,8 +304,13 @@ impl QueryResults {
     #[must_use]
     pub fn from_error(err: &str) -> Self {
         Self {
+            title: None,
             headers: Vec::new(),
+            column_types: Vec::new(),
+            column_kinds: Vec::new(),
             rows: Vec::new(),
+            null_mask: Vec::new(),
+            batches: Vec::new(),
             column_char_widths: Vec::new(),
             numeric_columns: Vec::new(),
             row_order: Vec::new(),
@@ -286,6 +405,97 @@ impl QueryResults {
     /// Iterates over rows in the current sort order.
     pub fn iter_rows(&self) -> impl Iterator<Item = &[String]> {
         (0..self.rows.len()).filter_map(|i| self.row(i))
+    }
+
+    /// Returns `true` when the cell at `(display_row, col)` is an Arrow SQL `NULL`.
+    #[must_use]
+    pub fn is_null_at(&self, display_row: usize, col: usize) -> bool {
+        let Some(raw_idx) = self.raw_row_index(display_row) else {
+            return false;
+        };
+        self.null_mask
+            .get(raw_idx)
+            .and_then(|r| r.get(col))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Returns the display [`CellKind`] for `(display_row, col)`, distinguishing real SQL `NULL`
+    /// from the literal string `"NULL"`.
+    #[must_use]
+    pub fn cell_kind_at(&self, display_row: usize, col: usize, value: &str) -> CellKind {
+        if self.is_null_at(display_row, col) {
+            return CellKind::Null;
+        }
+        if !self.batches.is_empty() {
+            return match self.column_kinds.get(col) {
+                Some(ColumnKind::Integer | ColumnKind::Float) => CellKind::Number,
+                Some(ColumnKind::Bool) => CellKind::Bool,
+                Some(ColumnKind::Text) | None => CellKind::Text,
+            };
+        }
+        classify_cell(value)
+    }
+
+    /// Returns the Arrow type label for `col`, if known.
+    #[must_use]
+    pub fn column_type(&self, col: usize) -> Option<&str> {
+        self.column_types.get(col).map(String::as_str)
+    }
+
+    /// Returns the coarse [`ColumnKind`] for `col`.
+    #[must_use]
+    pub fn column_kind(&self, col: usize) -> ColumnKind {
+        self.column_kinds
+            .get(col)
+            .copied()
+            .unwrap_or(ColumnKind::Text)
+    }
+
+    /// Returns Arrow [`RecordBatch`]es ordered according to the active column sort.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if concatenating or reordering Arrow batches fails.
+    pub fn ordered_batches(&self) -> Result<Vec<RecordBatch>, String> {
+        if self.batches.is_empty() {
+            return Err("no Arrow record batches available for Parquet export".to_string());
+        }
+        if self.row_order.is_empty() {
+            return Ok(self.batches.clone());
+        }
+        let schema = self.batches[0].schema();
+        let combined = concat_batches(&schema, &self.batches)
+            .map_err(|err| format!("failed to combine record batches: {err}"))?;
+        let indices =
+            UInt64Array::from(self.row_order.iter().map(|&i| i as u64).collect::<Vec<_>>());
+        let columns = combined
+            .columns()
+            .iter()
+            .map(|col| take(col.as_ref(), &indices, None))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("failed to reorder record batch: {err}"))?;
+        let batch = RecordBatch::try_new(schema, columns)
+            .map_err(|err| format!("failed to build sorted record batch: {err}"))?;
+        Ok(vec![batch])
+    }
+}
+
+fn format_data_type(dt: &DataType) -> String {
+    match dt {
+        DataType::Int8 => "TINYINT".to_string(),
+        DataType::Int16 => "SMALLINT".to_string(),
+        DataType::Int32 => "INT".to_string(),
+        DataType::Int64 => "BIGINT".to_string(),
+        DataType::UInt8 => "UTINYINT".to_string(),
+        DataType::UInt16 => "USMALLINT".to_string(),
+        DataType::UInt32 => "UINT".to_string(),
+        DataType::UInt64 => "UBIGINT".to_string(),
+        DataType::Float32 => "FLOAT".to_string(),
+        DataType::Float64 => "DOUBLE".to_string(),
+        DataType::Boolean => "BOOL".to_string(),
+        DataType::Utf8 | DataType::LargeUtf8 => "TEXT".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -438,6 +648,7 @@ fn compare_text_ci(a: &str, b: &str) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
+#[cfg(test)]
 fn detect_numeric_columns(num_cols: usize, rows: &[Vec<String>]) -> Vec<bool> {
     (0..num_cols)
         .map(|col| {

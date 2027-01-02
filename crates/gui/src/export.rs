@@ -1,10 +1,13 @@
-//! Export query results as CSV, JSON, or SQL INSERT statements.
+//! Export query results as CSV, JSON, SQL INSERT statements, or Parquet.
 
 use std::fmt::{self, Write as _};
+use std::fs::File;
+use std::path::Path;
 
+use parquet::arrow::ArrowWriter;
 use serde::{Deserialize, Serialize};
 
-use crate::results::QueryResults;
+use crate::results::{ColumnKind, QueryResults};
 
 /// Supported result export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -14,17 +17,19 @@ pub enum ExportFormat {
     Csv,
     Json,
     Sql,
+    Parquet,
 }
 
 impl ExportFormat {
-    pub const ALL: [Self; 3] = [Self::Csv, Self::Json, Self::Sql];
+    pub const ALL: [Self; 4] = [Self::Csv, Self::Json, Self::Sql, Self::Parquet];
 
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::Csv => Self::Json,
             Self::Json => Self::Sql,
-            Self::Sql => Self::Csv,
+            Self::Sql => Self::Parquet,
+            Self::Parquet => Self::Csv,
         }
     }
 
@@ -34,6 +39,7 @@ impl ExportFormat {
             Self::Csv => "csv",
             Self::Json => "json",
             Self::Sql => "sql",
+            Self::Parquet => "parquet",
         }
     }
 
@@ -43,6 +49,7 @@ impl ExportFormat {
             Self::Csv => "CSV",
             Self::Json => "JSON",
             Self::Sql => "SQL",
+            Self::Parquet => "Parquet",
         }
     }
 }
@@ -73,14 +80,54 @@ pub fn replace_extension(path: &str, format: ExportFormat) -> String {
     )
 }
 
-/// Serializes `results` in the selected `format`.
+/// Writes `results` to `path` in the selected `format`.
+///
+/// # Errors
+///
+/// Returns an error message if writing the file or encoding Parquet fails.
+pub fn write_export(
+    results: &QueryResults,
+    format: ExportFormat,
+    table: &str,
+    path: &Path,
+) -> Result<(), String> {
+    if format == ExportFormat::Parquet {
+        return export_parquet(results, path);
+    }
+    let content = format_export(results, format, table);
+    std::fs::write(path, content).map_err(|err| err.to_string())
+}
+
+/// Serializes text-based `results` in the selected `format`.
 #[must_use]
 pub fn format_export(results: &QueryResults, format: ExportFormat, table: &str) -> String {
     match format {
-        ExportFormat::Csv => export_csv(results),
+        ExportFormat::Csv | ExportFormat::Parquet => export_csv(results),
         ExportFormat::Json => export_json(results),
         ExportFormat::Sql => export_sql(results, table),
     }
+}
+
+/// Writes `results` as a Parquet file at `path`, preserving Arrow schema and sort order.
+///
+/// # Errors
+///
+/// Returns an error message if no Arrow batches exist or encoding/I/O fails.
+pub fn export_parquet(results: &QueryResults, path: &Path) -> Result<(), String> {
+    let batches = results.ordered_batches()?;
+    let schema = batches[0].schema();
+    let file = File::create(path).map_err(|err| format!("failed to create file: {err}"))?;
+    let mut writer = ArrowWriter::try_new(file, schema, None)
+        .map_err(|err| format!("failed to create parquet writer: {err}"))?;
+    for batch in &batches {
+        writer
+            .write(batch)
+            .map_err(|err| format!("failed to write parquet batch: {err}"))?;
+    }
+    writer
+        .close()
+        .map_err(|err| format!("failed to finalize parquet file: {err}"))?;
+    Ok(())
 }
 
 /// Formats `results` as RFC 4180-style CSV.
@@ -109,20 +156,59 @@ fn escape_csv_field(field: &str) -> String {
     }
 }
 
-/// Formats `results` as a pretty-printed JSON array of objects.
+/// Formats `results` as a pretty-printed JSON array of typed objects.
 #[must_use]
 pub fn export_json(results: &QueryResults) -> String {
-    let objects: Vec<serde_json::Value> = results
-        .iter_rows()
-        .map(|row| {
+    let objects: Vec<serde_json::Value> = (0..results.row_count())
+        .filter_map(|display_row| {
+            let row = results.row(display_row)?;
             let mut map = serde_json::Map::with_capacity(results.headers.len());
-            for (header, value) in results.headers.iter().zip(row.iter()) {
-                map.insert(header.clone(), serde_json::Value::String(value.clone()));
+            for (col_idx, (header, value)) in results.headers.iter().zip(row.iter()).enumerate() {
+                let json_val = cell_to_json(results, display_row, col_idx, value);
+                map.insert(header.clone(), json_val);
             }
-            serde_json::Value::Object(map)
+            Some(serde_json::Value::Object(map))
         })
         .collect();
     serde_json::to_string_pretty(&objects).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn cell_to_json(
+    results: &QueryResults,
+    display_row: usize,
+    col_idx: usize,
+    value: &str,
+) -> serde_json::Value {
+    if results.is_null_at(display_row, col_idx) {
+        return serde_json::Value::Null;
+    }
+    match results.column_kind(col_idx) {
+        ColumnKind::Integer => value
+            .trim()
+            .parse::<i64>()
+            .map(serde_json::Value::from)
+            .or_else(|_| value.trim().parse::<u64>().map(serde_json::Value::from))
+            .unwrap_or_else(|_| serde_json::Value::String(value.to_string())),
+        ColumnKind::Float => value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map_or_else(
+                || serde_json::Value::String(value.to_string()),
+                serde_json::Value::Number,
+            ),
+        ColumnKind::Bool => {
+            if value.eq_ignore_ascii_case("true") {
+                serde_json::Value::Bool(true)
+            } else if value.eq_ignore_ascii_case("false") {
+                serde_json::Value::Bool(false)
+            } else {
+                serde_json::Value::String(value.to_string())
+            }
+        }
+        ColumnKind::Text => serde_json::Value::String(value.to_string()),
+    }
 }
 
 /// Formats `results` as SQL `INSERT INTO` statements targeting `table`.
@@ -131,16 +217,14 @@ pub fn export_sql(results: &QueryResults, table: &str) -> String {
     let mut out = String::new();
     let escaped_table = table.replace('"', "\"\"");
     let cols = results.headers.join(", ");
-    for row in results.iter_rows() {
+    for display_row in 0..results.row_count() {
+        let Some(row) = results.row(display_row) else {
+            continue;
+        };
         let vals: Vec<String> = row
             .iter()
-            .map(|v| {
-                if v.eq_ignore_ascii_case("null") {
-                    "NULL".to_string()
-                } else {
-                    format!("'{}'", v.replace('\'', "''"))
-                }
-            })
+            .enumerate()
+            .map(|(col_idx, v)| format_sql_value(results, display_row, col_idx, v))
             .collect();
         let _ = writeln!(
             out,
@@ -149,6 +233,32 @@ pub fn export_sql(results: &QueryResults, table: &str) -> String {
         );
     }
     out
+}
+
+fn format_sql_value(
+    results: &QueryResults,
+    display_row: usize,
+    col_idx: usize,
+    value: &str,
+) -> String {
+    if results.is_null_at(display_row, col_idx)
+        || (results.batches.is_empty() && value.eq_ignore_ascii_case("null"))
+    {
+        return "NULL".to_string();
+    }
+    match results.column_kind(col_idx) {
+        ColumnKind::Integer | ColumnKind::Float if !results.batches.is_empty() => {
+            value.trim().to_string()
+        }
+        ColumnKind::Bool if !results.batches.is_empty() => {
+            if value.eq_ignore_ascii_case("true") {
+                "TRUE".to_string()
+            } else {
+                "FALSE".to_string()
+            }
+        }
+        _ => format!("'{}'", value.replace('\'', "''")),
+    }
 }
 
 #[cfg(test)]
@@ -216,11 +326,60 @@ mod tests {
 
         let json = export_json(&results);
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json output");
-        assert_eq!(parsed[0]["id"], "2");
-        assert_eq!(parsed[1]["id"], "1");
+        assert_eq!(parsed[0]["id"], 2);
+        assert_eq!(parsed[1]["id"], 1);
 
         let sql = export_sql(&results, "items");
         let first_line = sql.lines().next().expect("at least one insert line");
         assert!(first_line.contains("VALUES ('2', NULL, 'plain');"));
+    }
+
+    #[test]
+    fn typed_json_sql_and_parquet_preserve_nulls_and_types() {
+        use std::sync::Arc;
+
+        use arrow::array::{BooleanArray, Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+            Field::new("active", DataType::Boolean, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![10, 2])),
+                Arc::new(StringArray::from(vec![Some("NULL"), None])),
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false)])),
+            ],
+        )
+        .expect("record batch");
+
+        let mut results = QueryResults::from_batches(&[batch]).with_title("items");
+        assert_eq!(results.title.as_deref(), Some("items"));
+        assert!(!results.is_null_at(0, 1));
+        assert!(results.is_null_at(1, 1));
+
+        let json = export_json(&results);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed[0]["id"], 10);
+        assert_eq!(parsed[0]["label"], "NULL");
+        assert_eq!(parsed[0]["active"], true);
+        assert!(parsed[1]["label"].is_null());
+
+        let sql = export_sql(&results, "items");
+        assert!(sql.contains("VALUES (10, 'NULL', TRUE);"), "sql: {sql}");
+        assert!(sql.contains("VALUES (2, NULL, FALSE);"), "sql: {sql}");
+
+        results.toggle_sort(0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parquet_path = dir.path().join("out.parquet");
+        export_parquet(&results, &parquet_path).expect("export parquet");
+        assert!(
+            std::fs::metadata(&parquet_path).expect("metadata").len() > 0,
+            "parquet file should be non-empty"
+        );
     }
 }
