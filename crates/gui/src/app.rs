@@ -11,7 +11,8 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 
 use crate::completion::{
-    Completion, build_candidates, byte_to_char_index, char_to_byte_index, word_before_cursor,
+    Completion, build_candidates, build_qualified_candidates, byte_to_char_index,
+    char_to_byte_index, missing_schemas_for_sql, qualified_word_before_cursor,
 };
 use crate::connection::{ConnectionConfig, ConnectionMode};
 use crate::error::Error;
@@ -26,7 +27,10 @@ use crate::saved_queries::SavedQueries;
 use crate::settings::{
     LayoutOrder, MAX_FONT_SIZE, MAX_PREVIEW_LIMIT, MIN_FONT_SIZE, MIN_PREVIEW_LIMIT, SettingsStore,
 };
-use crate::sql::{highlight_sql_job, should_execute_on_enter, sql_to_execute, strip_sql_comments};
+use crate::sql::{
+    format_sql, highlight_sql_job, should_execute_on_enter, sql_to_execute, strip_sql_comments,
+    toggle_line_comments,
+};
 use crate::tabs::QueryTabs;
 use crate::theme::{Palette, ThemeChoice, apply_palette};
 use crate::worker::{DbCommand, DbEvent, DbHandle};
@@ -608,16 +612,29 @@ impl PotatoApp {
             return;
         }
 
-        let (start_byte, prefix, end_byte) = {
+        let (qualifier, start_byte, prefix, end_byte, sql_snapshot) = {
             let tab = self.tabs.active();
-            let (start, pfx) = word_before_cursor(&tab.sql_input, tab.cursor_char);
+            let (qual, start, pfx) = qualified_word_before_cursor(&tab.sql_input, tab.cursor_char);
             let end = char_to_byte_index(&tab.sql_input, tab.cursor_char);
-            (start, pfx, end)
+            (qual, start, pfx, end, tab.sql_input.clone())
         };
-        if prefix.is_empty() {
-            return;
+        for missing in missing_schemas_for_sql(&sql_snapshot, &self.tables, &self.schema_cache) {
+            self.worker.send(DbCommand::LoadSchema(missing));
         }
-        let candidates = build_candidates(&prefix, &self.tables, &self.schema_cache);
+        let candidates = if let Some(qual) = qualifier {
+            build_qualified_candidates(
+                &qual,
+                &prefix,
+                &sql_snapshot,
+                &self.tables,
+                &self.schema_cache,
+            )
+        } else {
+            if prefix.is_empty() {
+                return;
+            }
+            build_candidates(&prefix, &self.tables, &self.schema_cache)
+        };
         if candidates.is_empty() {
             return;
         }
@@ -821,6 +838,17 @@ impl PotatoApp {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::D)) {
             self.describe_selected_table();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Slash)) {
+            let tab = self.tabs.active_mut();
+            let (updated, new_cursor) =
+                toggle_line_comments(&tab.sql_input, tab.cursor_char, tab.selection_chars);
+            tab.sql_input = updated;
+            tab.cursor_char = new_cursor;
+            tab.selection_chars = None;
+            self.pending.cursor_char = Some(new_cursor);
+            self.completion = None;
             return;
         }
 
@@ -1514,6 +1542,36 @@ impl PotatoApp {
 
     fn draw_tab_bar_right_actions(&mut self, ui: &mut egui::Ui, p: Palette) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ghost_button(ui, "Run File", p.subtext0, 11.5)
+                .on_hover_text("Open and execute a .sql script")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("SQL", &["sql"])
+                    .pick_file()
+            {
+                let tab_id = self.tabs.active().id;
+                self.busy = true;
+                self.tabs.active_mut().status = "Running script…".to_string();
+                self.worker.send(DbCommand::ExecuteFile {
+                    path: path.display().to_string(),
+                    tab_id: Some(tab_id),
+                });
+            }
+            if ghost_button(ui, "Format", p.subtext0, 11.5)
+                .on_hover_text("Format SQL in editor")
+                .clicked()
+            {
+                let tab = self.tabs.active_mut();
+                let formatted = format_sql(&tab.sql_input);
+                if !formatted.is_empty() {
+                    let len = formatted.chars().count();
+                    tab.sql_input = formatted;
+                    tab.cursor_char = len;
+                    tab.selection_chars = None;
+                    self.pending.cursor_char = Some(len);
+                    self.pending.focus_query = true;
+                }
+            }
             if ghost_button(ui, "History", p.subtext0, 11.5)
                 .on_hover_text("Search history & saved queries (Ctrl/Cmd+R)")
                 .clicked()
@@ -1612,6 +1670,13 @@ impl PotatoApp {
                         if output.response.changed() {
                             self.completion = None;
                             self.history.reset_cursor();
+                            for missing in missing_schemas_for_sql(
+                                &tab.sql_input,
+                                &self.tables,
+                                &self.schema_cache,
+                            ) {
+                                self.worker.send(DbCommand::LoadSchema(missing));
+                            }
                         }
                     });
                 });
@@ -2256,6 +2321,7 @@ impl PotatoApp {
                             ("⌘↵ / Ctrl↵ / F5", "Run query"),
                             ("; + Enter", "Run query (configurable)"),
                             ("Tab", "Autocomplete (cycle)"),
+                            ("⌘/ / Ctrl+/", "Toggle line comments"),
                             ("Up / Down", "History navigation"),
                             ("Ctrl+U / K / W", "Clear line start / end / all"),
                             ("Ctrl+D", "Describe selected table"),
