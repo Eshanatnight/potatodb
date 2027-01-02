@@ -67,6 +67,18 @@ impl History {
         self.persist();
     }
 
+    /// Returns history entries matching `query` (case-insensitive), most-recent-first.
+    #[must_use]
+    pub fn search(&self, query: &str) -> Vec<&str> {
+        let needle = query.trim().to_ascii_lowercase();
+        self.entries
+            .iter()
+            .rev()
+            .filter(|entry| needle.is_empty() || entry.to_ascii_lowercase().contains(&needle))
+            .map(String::as_str)
+            .collect()
+    }
+
     /// Resets active up/down navigation state.
     pub const fn reset_cursor(&mut self) {
         self.cursor = None;
@@ -154,5 +166,10 @@ mod tests {
         );
         assert_eq!(reloaded.next_entry(), HistoryStep::Cleared);
         assert_eq!(reloaded.next_entry(), HistoryStep::Inactive);
+        assert_eq!(reloaded.search("users"), vec!["SELECT *\nFROM users;"]);
+        assert_eq!(
+            reloaded.search(""),
+            vec!["SELECT *\nFROM users;", "SELECT 1;"]
+        );
     }
 }

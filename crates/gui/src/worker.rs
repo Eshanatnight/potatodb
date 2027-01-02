@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{Array, StringArray};
 use arrow::record_batch::RecordBatch;
-use potatodb_engine::{PotatoDB, QueryResult};
+use potatodb_engine::{PotatoDB, QueryLogEntry, QueryResult};
 
 use crate::connection::ConnectionConfig;
 use crate::error::Error;
@@ -32,6 +32,8 @@ pub enum DbCommand {
     LoadSchema(String),
     /// Enables or disables detailed query I/O timing output.
     SetTiming(bool),
+    /// Fetches the engine's in-memory recent query log.
+    LoadRecentQueries,
 }
 
 /// Events sent from the database worker back to the GUI thread.
@@ -59,6 +61,8 @@ pub enum DbEvent {
         table_name: String,
         columns: Vec<(String, String)>,
     },
+    /// Engine in-memory recent query log entries.
+    RecentQueriesLoaded(Vec<QueryLogEntry>),
 }
 
 /// Handle to the background database worker thread.
@@ -135,6 +139,10 @@ impl WorkerState {
             DbCommand::LoadSchema(name) => self.load_schema(&name).await,
             DbCommand::SetTiming(enabled) => {
                 self.show_timing = enabled;
+            }
+            DbCommand::LoadRecentQueries => {
+                let entries = self.db.as_ref().map_or_default(PotatoDB::recent_queries);
+                self.emit(DbEvent::RecentQueriesLoaded(entries));
             }
         }
     }

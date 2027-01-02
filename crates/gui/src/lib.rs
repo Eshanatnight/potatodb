@@ -13,6 +13,7 @@ mod fonts;
 mod history;
 mod recent;
 mod results;
+mod saved_queries;
 mod settings;
 mod sql;
 mod tabs;

@@ -22,6 +22,7 @@ use crate::fonts::install_fonts;
 use crate::history::{History, HistoryStep};
 use crate::recent::{RecentDatabases, display_name, display_subtitle};
 use crate::results::{CellKind, QueryResults, SortDirection};
+use crate::saved_queries::SavedQueries;
 use crate::settings::{
     LayoutOrder, MAX_FONT_SIZE, MAX_PREVIEW_LIMIT, MIN_FONT_SIZE, MIN_PREVIEW_LIMIT, SettingsStore,
 };
@@ -75,6 +76,27 @@ enum ModalKind {
     OpenDb,
     Settings,
     RowInspector,
+    History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HistoryTab {
+    #[default]
+    History,
+    Saved,
+    EngineLog,
+}
+
+impl HistoryTab {
+    const ALL: [Self; 3] = [Self::History, Self::Saved, Self::EngineLog];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::History => "History",
+            Self::Saved => "Saved",
+            Self::EngineLog => "Engine Log",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -180,6 +202,11 @@ pub struct PotatoApp {
     tabs: QueryTabs,
     pending: PendingUi,
     history: History,
+    saved_queries: SavedQueries,
+    engine_query_log: Vec<potatodb_engine::QueryLogEntry>,
+    history_tab: HistoryTab,
+    history_search: String,
+    save_query_name: String,
     recent: RecentDatabases,
     busy: bool,
     tables: Vec<String>,
@@ -256,6 +283,11 @@ impl PotatoApp {
                 ..PendingUi::default()
             },
             history: History::load_default(),
+            saved_queries: SavedQueries::load_default(),
+            engine_query_log: Vec::new(),
+            history_tab: HistoryTab::History,
+            history_search: String::new(),
+            save_query_name: String::new(),
             recent,
             busy: true,
             tables: Vec::new(),
@@ -336,6 +368,9 @@ impl PotatoApp {
                     columns,
                 } => {
                     self.schema_cache.insert(table_name, columns);
+                }
+                DbEvent::RecentQueriesLoaded(entries) => {
+                    self.engine_query_log = entries;
                 }
             }
         }
@@ -522,6 +557,12 @@ impl PotatoApp {
         self.modal = ModalKind::Export;
     }
 
+    fn open_history_modal(&mut self) {
+        self.worker.send(DbCommand::LoadRecentQueries);
+        self.save_query_name.clear();
+        self.modal = ModalKind::History;
+    }
+
     fn clear_results(&mut self) {
         self.tabs.active_mut().clear_results();
     }
@@ -634,7 +675,10 @@ impl PotatoApp {
                 }
                 return;
             }
-            ModalKind::OpenDb | ModalKind::Settings | ModalKind::RowInspector => {
+            ModalKind::OpenDb
+            | ModalKind::Settings
+            | ModalKind::RowInspector
+            | ModalKind::History => {
                 if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                     self.modal = ModalKind::None;
                 }
@@ -657,34 +701,7 @@ impl PotatoApp {
             self.modal = ModalKind::Help;
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
-            self.preview_limit_draft = self.settings.get().preview_limit.to_string();
-            self.modal = ModalKind::Settings;
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
-            self.settings.get_mut().sidebar_visible = !self.settings.get().sidebar_visible;
-            self.settings.save();
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.open_export_modal(None);
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
-            self.pending.focus_filter = true;
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
-            self.clear_results();
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
-            self.open_dialog.error = None;
-            self.modal = ModalKind::OpenDb;
-            return;
-        }
-        if self.handle_tab_shortcuts(ctx) {
+        if self.handle_global_shortcuts(ctx) || self.handle_tab_shortcuts(ctx) {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -714,6 +731,30 @@ impl PotatoApp {
             Focus::Sidebar => self.handle_sidebar_shortcuts(ctx),
             Focus::Results => self.handle_results_shortcuts(ctx),
         }
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            self.preview_limit_draft = self.settings.get().preview_limit.to_string();
+            self.modal = ModalKind::Settings;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.settings.get_mut().sidebar_visible = !self.settings.get().sidebar_visible;
+            self.settings.save();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+            self.open_export_modal(None);
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
+            self.open_history_modal();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            self.pending.focus_filter = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
+            self.clear_results();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+            self.open_dialog.error = None;
+            self.modal = ModalKind::OpenDb;
+        } else {
+            return false;
+        }
+        true
     }
 
     fn handle_tab_shortcuts(&mut self, ctx: &egui::Context) -> bool {
@@ -1453,6 +1494,7 @@ impl PotatoApp {
                         }
                     });
                 });
+            self.draw_tab_bar_right_actions(ui, p);
         });
 
         if let Some(idx) = close_idx {
@@ -1468,6 +1510,41 @@ impl PotatoApp {
             self.completion = None;
             self.pending.focus_query = true;
         }
+    }
+
+    fn draw_tab_bar_right_actions(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ghost_button(ui, "History", p.subtext0, 11.5)
+                .on_hover_text("Search history & saved queries (Ctrl/Cmd+R)")
+                .clicked()
+            {
+                self.open_history_modal();
+            }
+            let active_sql = self.tabs.active().sql_input.clone();
+            if active_sql.trim().is_empty() {
+                return;
+            }
+            let is_saved = self.saved_queries.contains_sql(&active_sql);
+            let star = if is_saved { "★" } else { "☆" };
+            let color = if is_saved { p.accent1 } else { p.subtext0 };
+            let tip = if is_saved {
+                "Remove from saved queries"
+            } else {
+                "Save current query"
+            };
+            if ghost_button(ui, star, color, 13.0)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                if is_saved {
+                    self.saved_queries.remove_by_sql(&active_sql);
+                    self.set_toast("Removed saved query".to_string(), false);
+                } else {
+                    self.saved_queries.save_query("", &active_sql);
+                    self.set_toast("Saved query".to_string(), false);
+                }
+            }
+        });
     }
 
     fn draw_sql_editor(&mut self, ui: &mut egui::Ui, p: Palette, height: f32) {
@@ -1830,6 +1907,147 @@ impl PotatoApp {
             ModalKind::OpenDb => self.draw_open_db_modal(ctx),
             ModalKind::Settings => self.draw_settings_modal(ctx),
             ModalKind::RowInspector => self.draw_row_inspector_modal(ctx),
+            ModalKind::History => self.draw_history_modal(ctx),
+        }
+    }
+
+    fn draw_history_modal(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let mut actions = HistoryActions::default();
+        let mut close = false;
+
+        let modal = egui::Modal::new(Id::unique("history_modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(580.0);
+                draw_modal_header(ui, "Query History & Saved", p);
+                ui.add_space(12.0);
+                segmented_control(
+                    ui,
+                    &HistoryTab::ALL,
+                    &mut self.history_tab,
+                    HistoryTab::label,
+                    p,
+                );
+                ui.add_space(10.0);
+                styled_input(ui, &mut self.history_search, None, 560.0, "Search SQL…", p);
+                ui.add_space(10.0);
+                ScrollArea::vertical()
+                    .id_salt("history_modal_scroll")
+                    .max_height(340.0)
+                    .show(ui, |ui| {
+                        self.draw_history_tab_body(ui, p, &mut actions);
+                    });
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "Done", p).clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        self.apply_history_actions(actions, &mut close);
+        if close || modal.should_close() {
+            self.modal = ModalKind::None;
+        }
+    }
+
+    fn draw_history_tab_body(&self, ui: &mut egui::Ui, p: Palette, actions: &mut HistoryActions) {
+        let needle = self.history_search.trim().to_ascii_lowercase();
+        match self.history_tab {
+            HistoryTab::History => {
+                let matches = self.history.search(&self.history_search);
+                if matches.is_empty() {
+                    ui.label(
+                        RichText::new("No matching history entries.")
+                            .color(p.overlay0)
+                            .italics(),
+                    );
+                }
+                for sql in matches.into_iter().take(100) {
+                    let is_saved = self.saved_queries.contains_sql(sql);
+                    draw_history_entry_row(ui, sql, None, is_saved, p, actions);
+                }
+            }
+            HistoryTab::Saved => {
+                let items: Vec<_> = self
+                    .saved_queries
+                    .entries()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| {
+                        needle.is_empty()
+                            || q.name.to_ascii_lowercase().contains(&needle)
+                            || q.sql.to_ascii_lowercase().contains(&needle)
+                    })
+                    .collect();
+                if items.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No saved queries yet. Click ☆ in the editor toolbar to save one.",
+                        )
+                        .color(p.overlay0)
+                        .italics(),
+                    );
+                }
+                for (idx, q) in items {
+                    draw_saved_query_row(ui, idx, &q.name, &q.sql, p, actions);
+                }
+            }
+            HistoryTab::EngineLog => {
+                let items: Vec<_> = self
+                    .engine_query_log
+                    .iter()
+                    .rev()
+                    .filter(|e| needle.is_empty() || e.sql.to_ascii_lowercase().contains(&needle))
+                    .collect();
+                if items.is_empty() {
+                    ui.label(
+                        RichText::new("No engine query log entries yet.")
+                            .color(p.overlay0)
+                            .italics(),
+                    );
+                }
+                for entry in items {
+                    let meta = format!(
+                        "{:.1}ms · {} rows",
+                        entry.duration.as_secs_f64() * 1000.0,
+                        entry.rows
+                    );
+                    let is_saved = self.saved_queries.contains_sql(&entry.sql);
+                    draw_history_entry_row(ui, &entry.sql, Some(&meta), is_saved, p, actions);
+                }
+            }
+        }
+    }
+
+    fn apply_history_actions(&mut self, actions: HistoryActions, close: &mut bool) {
+        if let Some(idx) = actions.remove_saved {
+            self.saved_queries.remove(idx);
+        }
+        if let Some(sql) = actions.save_sql {
+            if self.saved_queries.contains_sql(&sql) {
+                self.saved_queries.remove_by_sql(&sql);
+            } else {
+                self.saved_queries.save_query(&self.save_query_name, &sql);
+                self.set_toast("Saved query".to_string(), false);
+            }
+        }
+        if let Some(sql) = actions.insert_sql {
+            let tab = self.tabs.active_mut();
+            let len = sql.chars().count();
+            tab.sql_input = sql;
+            tab.cursor_char = len;
+            tab.selection_chars = None;
+            self.pending.cursor_char = Some(len);
+            self.pending.focus_query = true;
+            *close = true;
+        } else if let Some(sql) = actions.run_sql {
+            let tab = self.tabs.active_mut();
+            tab.sql_input.clone_from(&sql);
+            self.dispatch_execute(strip_sql_comments(&sql));
+            *close = true;
         }
     }
 
@@ -2026,6 +2244,7 @@ impl PotatoApp {
                             ("⌘S / Ctrl+S", "Export results"),
                             ("⌘C / Ctrl+C", "Copy selected cell / row"),
                             ("⌘F / Ctrl+F", "Filter loaded rows"),
+                            ("⌘R / Ctrl+R", "Search history & saved queries"),
                             ("⌘L / Ctrl+L", "Clear results"),
                             ("F1 / ?", "Toggle help"),
                             ("⌘Q / Ctrl+Q", "Quit"),
@@ -2846,6 +3065,84 @@ fn draw_recent_databases(ui: &mut egui::Ui, entries: &[String], p: Palette) -> O
         }
     }
     chosen
+}
+
+#[derive(Default)]
+struct HistoryActions {
+    insert_sql: Option<String>,
+    run_sql: Option<String>,
+    save_sql: Option<String>,
+    remove_saved: Option<usize>,
+}
+
+fn draw_saved_query_row(
+    ui: &mut egui::Ui,
+    idx: usize,
+    name: &str,
+    sql: &str,
+    p: Palette,
+    actions: &mut HistoryActions,
+) {
+    Frame::NONE
+        .fill(p.base)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).color(p.accent1).strong().size(12.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ghost_button(ui, "Delete", p.error, 11.0).clicked() {
+                        actions.remove_saved = Some(idx);
+                    }
+                    if ghost_button(ui, "Run", p.success, 11.0).clicked() {
+                        actions.run_sql = Some(sql.to_string());
+                    }
+                    if ghost_button(ui, "Insert", p.subtext1, 11.0).clicked() {
+                        actions.insert_sql = Some(sql.to_string());
+                    }
+                });
+            });
+            ui.label(RichText::new(sql).color(p.text).monospace().size(11.5));
+        });
+    ui.add_space(6.0);
+}
+
+fn draw_history_entry_row(
+    ui: &mut egui::Ui,
+    sql: &str,
+    meta: Option<&str>,
+    is_saved: bool,
+    p: Palette,
+    actions: &mut HistoryActions,
+) {
+    Frame::NONE
+        .fill(p.base)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(m) = meta {
+                    ui.label(RichText::new(m).color(p.overlay0).monospace().size(10.5));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ghost_button(ui, "Run", p.success, 11.0).clicked() {
+                        actions.run_sql = Some(sql.to_string());
+                    }
+                    if ghost_button(ui, "Insert", p.subtext1, 11.0).clicked() {
+                        actions.insert_sql = Some(sql.to_string());
+                    }
+                    let star = if is_saved { "★" } else { "☆" };
+                    let color = if is_saved { p.accent1 } else { p.overlay0 };
+                    if ghost_button(ui, star, color, 12.0).clicked() {
+                        actions.save_sql = Some(sql.to_string());
+                    }
+                });
+            });
+            ui.label(RichText::new(sql).color(p.text).monospace().size(11.5));
+        });
+    ui.add_space(6.0);
 }
 
 fn draw_divider(ui: &egui::Ui, p: Palette) {
