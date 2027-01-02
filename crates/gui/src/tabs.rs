@@ -23,6 +23,8 @@ pub struct QueryTab {
     pub selected_col: Option<usize>,
     /// Horizontal column scroll offset inside `results`.
     pub results_h_scroll: usize,
+    /// Client-side substring filter applied to `results`.
+    pub results_filter: String,
     /// Short status text for the last operation in this tab.
     pub status: String,
     /// Formatted elapsed duration or timing string for the last query in this tab.
@@ -43,6 +45,7 @@ impl QueryTab {
             selected_row: None,
             selected_col: None,
             results_h_scroll: 0,
+            results_filter: String::new(),
             status: String::new(),
             elapsed: String::new(),
         }
@@ -54,6 +57,7 @@ impl QueryTab {
         self.selected_row = None;
         self.selected_col = None;
         self.results_h_scroll = 0;
+        self.results_filter.clear();
         self.status.clear();
         self.elapsed.clear();
     }
