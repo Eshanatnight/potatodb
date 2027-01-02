@@ -19,6 +19,8 @@ pub struct QueryTab {
     pub results: QueryResults,
     /// Currently selected display row index inside `results`.
     pub selected_row: Option<usize>,
+    /// Currently selected column index inside `results` for cell copy/inspect.
+    pub selected_col: Option<usize>,
     /// Horizontal column scroll offset inside `results`.
     pub results_h_scroll: usize,
     /// Short status text for the last operation in this tab.
@@ -39,6 +41,7 @@ impl QueryTab {
             selection_chars: None,
             results: QueryResults::default(),
             selected_row: None,
+            selected_col: None,
             results_h_scroll: 0,
             status: String::new(),
             elapsed: String::new(),
@@ -49,6 +52,7 @@ impl QueryTab {
     pub fn clear_results(&mut self) {
         self.results = QueryResults::default();
         self.selected_row = None;
+        self.selected_col = None;
         self.results_h_scroll = 0;
         self.status.clear();
         self.elapsed.clear();
