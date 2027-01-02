@@ -8,6 +8,7 @@ mod app;
 mod completion;
 mod connection;
 mod error;
+mod explain;
 mod export;
 mod fonts;
 mod history;

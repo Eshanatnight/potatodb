@@ -16,6 +16,7 @@ use crate::completion::{
 };
 use crate::connection::{ConnectionConfig, ConnectionMode};
 use crate::error::Error;
+use crate::explain::{PlanNode, is_explain_results, parse_explain_results};
 use crate::export::{
     ExportFormat, format_row_csv, format_row_json, format_row_sql, replace_extension, write_export,
 };
@@ -33,7 +34,9 @@ use crate::sql::{
 };
 use crate::tabs::QueryTabs;
 use crate::theme::{Palette, ThemeChoice, apply_palette};
-use crate::worker::{CatalogObjects, DbCommand, DbEvent, DbHandle, TableStats};
+use crate::worker::{
+    CatalogObjects, DbCommand, DbEvent, DbHandle, QueryMetricsSnapshot, TableStats,
+};
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
 const SIDEBAR_HIDE_WIDTH: f32 = 540.0;
@@ -82,6 +85,7 @@ enum ModalKind {
     RowInspector,
     History,
     ConfirmDrop,
+    Metrics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -220,6 +224,8 @@ pub struct PotatoApp {
     selected_table: usize,
     schema_cache: HashMap<String, Vec<(String, String)>>,
     stats_cache: HashMap<String, TableStats>,
+    metrics_history: Vec<QueryMetricsSnapshot>,
+    show_explain_tree: bool,
     data_url: String,
     palette: Palette,
     modal: ModalKind,
@@ -304,6 +310,8 @@ impl PotatoApp {
             selected_table: 0,
             schema_cache: HashMap::new(),
             stats_cache: HashMap::new(),
+            metrics_history: Vec::new(),
+            show_explain_tree: true,
             data_url,
             palette,
             modal: ModalKind::None,
@@ -364,6 +372,7 @@ impl PotatoApp {
                     results,
                     status,
                     elapsed,
+                    metrics,
                     toast,
                     tables,
                     objects,
@@ -375,6 +384,7 @@ impl PotatoApp {
                         *results,
                         status,
                         elapsed,
+                        metrics,
                         toast,
                         tables,
                         objects,
@@ -448,6 +458,7 @@ impl PotatoApp {
         results: QueryResults,
         status: String,
         elapsed: String,
+        metrics: QueryMetricsSnapshot,
         toast: Option<String>,
         tables: Option<Vec<String>>,
         objects: Option<CatalogObjects>,
@@ -455,6 +466,13 @@ impl PotatoApp {
         preview_context: Option<(String, usize, bool)>,
     ) {
         self.busy = false;
+        if !metrics.sql.is_empty() {
+            self.metrics_history.push(metrics);
+            if self.metrics_history.len() > 20 {
+                let drop_count = self.metrics_history.len() - 20;
+                self.metrics_history.drain(0..drop_count);
+            }
+        }
         let is_active = tab_id.is_none() || tab_id == Some(self.tabs.active().id);
         let selected_row = (results.row_count() > 0).then_some(0);
         let target = if let Some(tab) = tab_id.and_then(|id| self.tabs.find_mut_by_id(id)) {
@@ -736,7 +754,8 @@ impl PotatoApp {
             | ModalKind::Settings
             | ModalKind::RowInspector
             | ModalKind::History
-            | ModalKind::ConfirmDrop => {
+            | ModalKind::ConfirmDrop
+            | ModalKind::Metrics => {
                 if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                     self.modal = ModalKind::None;
                 }
@@ -1496,76 +1515,8 @@ impl PotatoApp {
 
                 let editor_h = (ui.available_height() - 34.0).max(48.0);
                 self.draw_sql_editor(ui, p, editor_h);
-
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let has_selection = self
-                        .tabs
-                        .active()
-                        .selection_chars
-                        .is_some_and(|(a, b)| a != b);
-                    if has_selection {
-                        ui.label(
-                            RichText::new("Selection active")
-                                .color(p.accent1)
-                                .size(11.0),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let run_label = if has_selection {
-                            "Run sel"
-                        } else if cfg!(target_os = "macos") {
-                            "Run ⌘↵"
-                        } else {
-                            "Run Ctrl↵"
-                        };
-                        let can_run = !self.tabs.active().sql_input.trim().is_empty() && !self.busy;
-                        let run_btn = egui::Button::new(
-                            RichText::new(run_label).color(p.run_fg).strong().size(12.5),
-                        )
-                        .fill(if can_run {
-                            p.run_bg
-                        } else {
-                            p.run_bg.gamma_multiply(0.55)
-                        })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(7))
-                        .min_size(vec2(78.0, 28.0));
-
-                        if ui
-                            .add_enabled(can_run, run_btn)
-                            .on_hover_text(
-                                "Execute selection or statement under cursor (F5 / ;+Enter)",
-                            )
-                            .clicked()
-                        {
-                            self.execute_current_input();
-                        }
-
-                        let elapsed = self.tabs.active().elapsed.clone();
-                        if !elapsed.is_empty() {
-                            ui.add_space(4.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(&elapsed)
-                                            .color(p.subtext0)
-                                            .monospace()
-                                            .size(11.5),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("Click to toggle detailed I/O timing")
-                                .clicked()
-                            {
-                                let next = !self.settings.get().show_timing;
-                                self.settings.get_mut().show_timing = next;
-                                self.settings.save();
-                                self.worker.send(DbCommand::SetTiming(next));
-                            }
-                        }
-                    });
-                });
+                self.draw_query_footer(ui, p);
             });
 
         let rect = resp.response.rect;
@@ -1576,6 +1527,88 @@ impl PotatoApp {
         ui.painter()
             .hline(rect.x_range(), divider_y, Stroke::new(1.0, p.border));
         self.query_rect = rect;
+    }
+
+    fn draw_query_footer(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.horizontal(|ui| {
+            let has_selection = self
+                .tabs
+                .active()
+                .selection_chars
+                .is_some_and(|(a, b)| a != b);
+            if has_selection {
+                ui.label(
+                    RichText::new("Selection active")
+                        .color(p.accent1)
+                        .size(11.0),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let run_label = if has_selection {
+                    "Run sel"
+                } else if cfg!(target_os = "macos") {
+                    "Run ⌘↵"
+                } else {
+                    "Run Ctrl↵"
+                };
+                let can_run = !self.tabs.active().sql_input.trim().is_empty() && !self.busy;
+                let run_btn =
+                    egui::Button::new(RichText::new(run_label).color(p.run_fg).strong().size(12.5))
+                        .fill(if can_run {
+                            p.run_bg
+                        } else {
+                            p.run_bg.gamma_multiply(0.55)
+                        })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(78.0, 28.0));
+
+                if ui
+                    .add_enabled(can_run, run_btn)
+                    .on_hover_text("Execute selection or statement under cursor (F5 / ;+Enter)")
+                    .clicked()
+                {
+                    self.execute_current_input();
+                }
+
+                let elapsed = self.tabs.active().elapsed.clone();
+                if !elapsed.is_empty() {
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(&elapsed)
+                                    .color(p.subtext0)
+                                    .monospace()
+                                    .size(11.5),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Click to view query metrics & plan cache stats")
+                        .clicked()
+                    {
+                        self.modal = ModalKind::Metrics;
+                    }
+                }
+                let active_sql = self.tabs.active().sql_input.trim().to_string();
+                if !active_sql.is_empty()
+                    && !self.busy
+                    && ghost_button(ui, "Explain", p.subtext0, 11.5)
+                        .on_hover_text("Run EXPLAIN on current query")
+                        .clicked()
+                {
+                    let cleaned = strip_sql_comments(&active_sql);
+                    if !cleaned.is_empty() {
+                        let stmt = if cleaned.to_ascii_uppercase().starts_with("EXPLAIN") {
+                            cleaned
+                        } else {
+                            format!("EXPLAIN {cleaned}")
+                        };
+                        self.dispatch_execute(stmt);
+                    }
+                }
+            });
+        });
     }
 
     fn draw_tab_bar(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -1862,6 +1895,11 @@ impl PotatoApp {
                 return;
             }
 
+            if self.show_explain_tree && is_explain_results(&self.tabs.active().results) {
+                self.draw_explain_tree(ui, p);
+                return;
+            }
+
             self.draw_results_table(ui, p, row_count);
         });
 
@@ -1909,29 +1947,7 @@ impl PotatoApp {
                     if let Some(tbl) = self.tabs.active().preview_table.clone() {
                         let page = self.tabs.active().preview_page;
                         let has_more = self.tabs.active().has_more_rows;
-                        if page > 0 || has_more {
-                            ui.add_space(6.0);
-                            if page > 0
-                                && ghost_button(ui, "‹ Prev", p.subtext1, 11.5)
-                                    .on_hover_text("Previous page")
-                                    .clicked()
-                            {
-                                paginate_to = Some((tbl.clone(), page - 1));
-                            }
-                            ui.label(
-                                RichText::new(format!("Page {}", page + 1))
-                                    .color(p.overlay0)
-                                    .monospace()
-                                    .size(11.0),
-                            );
-                            if has_more
-                                && ghost_button(ui, "Next ›", p.subtext1, 11.5)
-                                    .on_hover_text("Next page")
-                                    .clicked()
-                            {
-                                paginate_to = Some((tbl, page + 1));
-                            }
-                        }
+                        paginate_to = draw_pagination_controls(ui, &tbl, page, has_more, p);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ghost_button(ui, "Export", p.subtext0, 12.0)
@@ -1947,6 +1963,16 @@ impl PotatoApp {
                                 .clicked()
                         {
                             open_inspector = true;
+                        }
+                        if has_data && is_explain_results(&self.tabs.active().results) {
+                            let label = if self.show_explain_tree {
+                                "Table view"
+                            } else {
+                                "Plan tree"
+                            };
+                            if ghost_button(ui, label, p.accent1, 11.5).clicked() {
+                                self.show_explain_tree = !self.show_explain_tree;
+                            }
                         }
                         if has_data {
                             self.draw_results_filter_box(ui, p);
@@ -2148,6 +2174,110 @@ impl PotatoApp {
             ModalKind::RowInspector => self.draw_row_inspector_modal(ctx),
             ModalKind::History => self.draw_history_modal(ctx),
             ModalKind::ConfirmDrop => self.draw_confirm_drop_modal(ctx),
+            ModalKind::Metrics => self.draw_metrics_modal(ctx),
+        }
+    }
+
+    fn draw_explain_tree(&self, ui: &mut egui::Ui, p: Palette) {
+        let sections = parse_explain_results(&self.tabs.active().results);
+        ScrollArea::both()
+            .id_salt("explain_tree_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        for (idx, (plan_type, roots)) in sections.iter().enumerate() {
+                            egui::CollapsingHeader::new(
+                                RichText::new(plan_type.to_ascii_uppercase())
+                                    .color(p.accent1)
+                                    .strong()
+                                    .size(11.5),
+                            )
+                            .id_salt(format!("explain_section_{idx}_{plan_type}"))
+                            .default_open(idx == 0)
+                            .show(ui, |ui| {
+                                for (node_idx, node) in roots.iter().enumerate() {
+                                    draw_plan_node(ui, node, &format!("{idx}_{node_idx}"), p);
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                    });
+            });
+    }
+
+    fn draw_metrics_modal(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("metrics_modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(580.0);
+                draw_modal_header(ui, "Query Metrics & Plan Cache", p);
+                ui.add_space(12.0);
+                if let Some(latest) = self.metrics_history.last() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Plan cache: {} cached plans · {} hits",
+                            latest.cached_plans, latest.cache_hits
+                        ))
+                        .color(p.accent1)
+                        .monospace()
+                        .size(12.0),
+                    );
+                    ui.add_space(10.0);
+                }
+                ScrollArea::vertical()
+                    .id_salt("metrics_history_scroll")
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        if self.metrics_history.is_empty() {
+                            ui.label(
+                                RichText::new("No query metrics recorded yet.")
+                                    .color(p.overlay0)
+                                    .italics(),
+                            );
+                        }
+                        for entry in self.metrics_history.iter().rev() {
+                            Frame::NONE
+                                .fill(p.base)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.2} ms · {} rows · {} files · {}",
+                                            entry.elapsed_ms,
+                                            entry.rows,
+                                            entry.parquet_files_read,
+                                            format_bytes(entry.bytes_scanned)
+                                        ))
+                                        .color(p.subtext0)
+                                        .monospace()
+                                        .size(11.0),
+                                    );
+                                    ui.label(
+                                        RichText::new(&entry.sql)
+                                            .color(p.text)
+                                            .monospace()
+                                            .size(11.5),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "Done", p).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || modal.should_close() {
+            self.modal = ModalKind::None;
         }
     }
 
@@ -2981,6 +3111,79 @@ fn draw_object_section(
             }
         }
     });
+}
+
+fn draw_pagination_controls(
+    ui: &mut egui::Ui,
+    table: &str,
+    page: usize,
+    has_more: bool,
+    p: Palette,
+) -> Option<(String, usize)> {
+    if page == 0 && !has_more {
+        return None;
+    }
+    let mut target = None;
+    ui.add_space(6.0);
+    if page > 0
+        && ghost_button(ui, "‹ Prev", p.subtext1, 11.5)
+            .on_hover_text("Previous page")
+            .clicked()
+    {
+        target = Some((table.to_string(), page - 1));
+    }
+    ui.label(
+        RichText::new(format!("Page {}", page + 1))
+            .color(p.overlay0)
+            .monospace()
+            .size(11.0),
+    );
+    if has_more
+        && ghost_button(ui, "Next ›", p.subtext1, 11.5)
+            .on_hover_text("Next page")
+            .clicked()
+    {
+        target = Some((table.to_string(), page + 1));
+    }
+    target
+}
+
+fn draw_plan_node(ui: &mut egui::Ui, node: &PlanNode, salt: &str, p: Palette) {
+    let header = egui::RichText::new(&node.operator)
+        .color(p.keyword)
+        .monospace()
+        .strong()
+        .size(12.0);
+    if node.children.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(header);
+            if !node.detail.is_empty() {
+                ui.label(
+                    RichText::new(&node.detail)
+                        .color(p.subtext0)
+                        .monospace()
+                        .size(11.5),
+                );
+            }
+        });
+    } else {
+        egui::CollapsingHeader::new(header)
+            .id_salt(format!("plan_node_{salt}"))
+            .default_open(true)
+            .show(ui, |ui| {
+                if !node.detail.is_empty() {
+                    ui.label(
+                        RichText::new(&node.detail)
+                            .color(p.subtext0)
+                            .monospace()
+                            .size(11.0),
+                    );
+                }
+                for (i, child) in node.children.iter().enumerate() {
+                    draw_plan_node(ui, child, &format!("{salt}_{i}"), p);
+                }
+            });
+    }
 }
 
 fn draw_sidebar_stats(

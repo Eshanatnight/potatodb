@@ -52,6 +52,18 @@ pub struct TableStats {
     pub deletion_vectors: usize,
 }
 
+/// Per-query execution metrics plus plan cache stats.
+#[derive(Debug, Clone, Default)]
+pub struct QueryMetricsSnapshot {
+    pub sql: String,
+    pub elapsed_ms: f64,
+    pub rows: usize,
+    pub parquet_files_read: usize,
+    pub bytes_scanned: u64,
+    pub cached_plans: usize,
+    pub cache_hits: u64,
+}
+
 /// Catalog metadata exposed by `PotatoDB` for the sidebar object browser.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogObjects {
@@ -79,6 +91,7 @@ pub enum DbEvent {
         results: Box<QueryResults>,
         status: String,
         elapsed: String,
+        metrics: QueryMetricsSnapshot,
         toast: Option<String>,
         tables: Option<Vec<String>>,
         objects: Option<CatalogObjects>,
@@ -259,6 +272,7 @@ impl WorkerState {
             )),
             status: "No database".to_string(),
             elapsed: format_elapsed(start.elapsed()),
+            metrics: QueryMetricsSnapshot::default(),
             toast: None,
             tables: None,
             objects: None,
@@ -318,7 +332,9 @@ impl WorkerState {
                 None,
             ),
         };
-        let elapsed = format_timing(self.show_timing, db, start.elapsed());
+        let duration = start.elapsed();
+        let elapsed = format_timing(self.show_timing, db, duration);
+        let metrics = snapshot_metrics(db, path, duration, results.row_count());
         let tables = Some(fetch_tables(db).await);
         let objects = Some(fetch_objects(db));
         self.emit(DbEvent::QueryFinished {
@@ -326,6 +342,7 @@ impl WorkerState {
             results: Box::new(results),
             status,
             elapsed,
+            metrics,
             toast,
             tables,
             objects,
@@ -415,6 +432,7 @@ impl WorkerState {
         } else {
             (None, None)
         };
+        let metrics = snapshot_metrics(db, sql, start.elapsed(), results.row_count());
         let preview_context = preview_page_info.map(|(name, page, _)| (name, page, has_more));
 
         self.emit(DbEvent::QueryFinished {
@@ -422,6 +440,7 @@ impl WorkerState {
             results: Box::new(results),
             status,
             elapsed,
+            metrics,
             toast,
             tables,
             objects,
@@ -454,6 +473,25 @@ fn run_worker(cmd_rx: &Receiver<DbCommand>, evt_tx: Sender<DbEvent>, ctx: egui::
 
     while let Ok(cmd) = cmd_rx.recv() {
         rt.block_on(state.handle_command(cmd));
+    }
+}
+
+fn snapshot_metrics(
+    db: &PotatoDB,
+    sql: &str,
+    duration: Duration,
+    rows: usize,
+) -> QueryMetricsSnapshot {
+    let m = db.last_query_metrics();
+    let (cached_plans, cache_hits) = db.plan_cache_stats();
+    QueryMetricsSnapshot {
+        sql: sql.to_string(),
+        elapsed_ms: duration.as_secs_f64() * 1000.0,
+        rows,
+        parquet_files_read: m.parquet_files_read,
+        bytes_scanned: m.bytes_scanned,
+        cached_plans,
+        cache_hits,
     }
 }
 
