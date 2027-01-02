@@ -33,7 +33,7 @@ use crate::sql::{
 };
 use crate::tabs::QueryTabs;
 use crate::theme::{Palette, ThemeChoice, apply_palette};
-use crate::worker::{CatalogObjects, DbCommand, DbEvent, DbHandle};
+use crate::worker::{CatalogObjects, DbCommand, DbEvent, DbHandle, TableStats};
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
 const SIDEBAR_HIDE_WIDTH: f32 = 540.0;
@@ -219,6 +219,7 @@ pub struct PotatoApp {
     drop_target: Option<String>,
     selected_table: usize,
     schema_cache: HashMap<String, Vec<(String, String)>>,
+    stats_cache: HashMap<String, TableStats>,
     data_url: String,
     palette: Palette,
     modal: ModalKind,
@@ -302,6 +303,7 @@ impl PotatoApp {
             drop_target: None,
             selected_table: 0,
             schema_cache: HashMap::new(),
+            stats_cache: HashMap::new(),
             data_url,
             palette,
             modal: ModalKind::None,
@@ -383,7 +385,9 @@ impl PotatoApp {
                 DbEvent::SchemaLoaded {
                     table_name,
                     columns,
+                    stats,
                 } => {
+                    self.stats_cache.insert(table_name.clone(), stats);
                     self.schema_cache.insert(table_name, columns);
                 }
                 DbEvent::RecentQueriesLoaded(entries) => {
@@ -401,6 +405,7 @@ impl PotatoApp {
         self.objects = objects;
         self.selected_table = 0;
         self.schema_cache.clear();
+        self.stats_cache.clear();
         self.tabs.clear_all_results();
         self.open_dialog.error = None;
         self.open_dialog.connecting = false;
@@ -481,6 +486,7 @@ impl PotatoApp {
         }
         if clear_schema_cache {
             self.schema_cache.clear();
+            self.stats_cache.clear();
         }
         if let Some(new_objects) = objects {
             self.objects = new_objects;
@@ -1275,12 +1281,30 @@ impl PotatoApp {
                 if let Some(cols) = schema
                     && !cols.is_empty()
                 {
+                    let stats = self
+                        .tables
+                        .get(self.selected_table)
+                        .and_then(|name| self.stats_cache.get(name))
+                        .copied();
+                    let mut run_vacuum = false;
+                    let mut run_describe = false;
                     ui.add_space(8.0);
                     let r = ui.available_rect_before_wrap();
                     ui.painter()
                         .hline(r.x_range(), r.top(), Stroke::new(1.0, p.border));
                     ui.add_space(12.0);
                     draw_sidebar_schema(ui, p, &cols);
+                    if let Some(st) = stats {
+                        ui.add_space(8.0);
+                        draw_sidebar_stats(ui, p, st, &mut run_vacuum, &mut run_describe);
+                    }
+                    if run_vacuum && let Some(name) = self.tables.get(self.selected_table).cloned()
+                    {
+                        let escaped = name.replace('"', "\"\"");
+                        self.dispatch_execute(format!("VACUUM \"{escaped}\""));
+                    } else if run_describe {
+                        self.describe_selected_table();
+                    }
                 }
             });
 
@@ -2957,6 +2981,89 @@ fn draw_object_section(
             }
         }
     });
+}
+
+fn draw_sidebar_stats(
+    ui: &mut egui::Ui,
+    p: Palette,
+    st: TableStats,
+    run_vacuum: &mut bool,
+    run_describe: &mut bool,
+) {
+    let r = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(r.x_range(), r.top(), Stroke::new(1.0, p.border));
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("STORAGE")
+            .color(p.overlay0)
+            .strong()
+            .size(10.5),
+    );
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!(
+            "{} files · {} · age {}",
+            st.file_count,
+            format_bytes(st.total_bytes),
+            format_age(st.oldest_file_age_secs)
+        ))
+        .color(p.subtext0)
+        .monospace()
+        .size(10.5),
+    );
+    if st.deletion_vectors > 0 {
+        ui.label(
+            RichText::new(format!("{} deletion vectors", st.deletion_vectors))
+                .color(p.number)
+                .monospace()
+                .size(10.5),
+        );
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ghost_button(ui, "Describe", p.subtext1, 11.0).clicked() {
+            *run_describe = true;
+        }
+        if ghost_button(ui, "VACUUM", p.accent1, 11.0)
+            .on_hover_text("Compact Parquet files for this table")
+            .clicked()
+        {
+            *run_vacuum = true;
+        }
+    });
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "human-readable display formatting of byte counts"
+)]
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_age(secs: u64) -> String {
+    if secs >= 86_400 {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3_600 {
+        format!("{}h", secs / 3_600)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 fn draw_sidebar_schema(ui: &mut egui::Ui, p: Palette, cols: &[(String, String)]) {

@@ -43,6 +43,15 @@ pub enum DbCommand {
     LoadRecentQueries,
 }
 
+/// Storage and compaction health stats for a single table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TableStats {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub oldest_file_age_secs: u64,
+    pub deletion_vectors: usize,
+}
+
 /// Catalog metadata exposed by `PotatoDB` for the sidebar object browser.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogObjects {
@@ -80,6 +89,7 @@ pub enum DbEvent {
     SchemaLoaded {
         table_name: String,
         columns: Vec<(String, String)>,
+        stats: TableStats,
     },
     /// Engine in-memory recent query log entries.
     RecentQueriesLoaded(Vec<QueryLogEntry>),
@@ -232,9 +242,11 @@ impl WorkerState {
             return;
         };
         if let Some(columns) = fetch_schema(db, table_name).await {
+            let stats = fetch_table_stats(db, table_name).await;
             self.emit(DbEvent::SchemaLoaded {
                 table_name: table_name.to_string(),
                 columns,
+                stats,
             });
         }
     }
@@ -493,6 +505,15 @@ async fn fetch_tables(db: &mut PotatoDB) -> Vec<String> {
     tables
 }
 
+async fn fetch_table_stats(db: &PotatoDB, table_name: &str) -> TableStats {
+    TableStats {
+        file_count: db.parquet_file_count(table_name).await.unwrap_or(0),
+        total_bytes: db.table_total_bytes(table_name).await.unwrap_or(0),
+        oldest_file_age_secs: db.table_oldest_file_age_secs(table_name).await.unwrap_or(0),
+        deletion_vectors: db.deletion_vector_count(table_name),
+    }
+}
+
 async fn fetch_schema(db: &mut PotatoDB, table_name: &str) -> Option<Vec<(String, String)>> {
     let escaped = table_name.replace('\'', "''");
     let sql = format!(
@@ -747,6 +768,7 @@ mod tests {
             DbEvent::SchemaLoaded {
                 table_name,
                 columns,
+                ..
             } => {
                 assert_eq!(table_name, "items");
                 assert_eq!(columns.len(), 2);
