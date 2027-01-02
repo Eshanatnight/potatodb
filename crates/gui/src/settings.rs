@@ -85,6 +85,8 @@ pub struct AppSettings {
     pub default_export_format: ExportFormat,
     /// Whether plain Enter executes a query ending in `;`.
     pub execute_on_semicolon_enter: bool,
+    /// Whether to preserve the SQL text in the editor after running a query.
+    pub keep_sql_after_run: bool,
     /// Whether to reopen the most recent database when `--data-dir` is omitted.
     pub reopen_last_database: bool,
 }
@@ -100,6 +102,7 @@ impl Default for AppSettings {
             preview_limit: DEFAULT_PREVIEW_LIMIT,
             default_export_format: ExportFormat::Csv,
             execute_on_semicolon_enter: true,
+            keep_sql_after_run: true,
             reopen_last_database: false,
         }
     }
@@ -205,6 +208,7 @@ mod tests {
         s.preview_limit = 2;
         s.default_export_format = ExportFormat::Json;
         s.execute_on_semicolon_enter = false;
+        s.keep_sql_after_run = false;
         s.reopen_last_database = true;
         store.save();
 
@@ -218,6 +222,7 @@ mod tests {
         assert_eq!(r.preview_limit, MIN_PREVIEW_LIMIT);
         assert_eq!(r.default_export_format, ExportFormat::Json);
         assert!(!r.execute_on_semicolon_enter);
+        assert!(!r.keep_sql_after_run);
         assert!(r.reopen_last_database);
     }
 
