@@ -15,7 +15,9 @@ use crate::completion::{
 };
 use crate::connection::{ConnectionConfig, ConnectionMode};
 use crate::error::Error;
-use crate::export::{ExportFormat, replace_extension, write_export};
+use crate::export::{
+    ExportFormat, format_row_csv, format_row_json, format_row_sql, replace_extension, write_export,
+};
 use crate::fonts::install_fonts;
 use crate::history::{History, HistoryStep};
 use crate::recent::{RecentDatabases, display_name, display_subtitle};
@@ -398,6 +400,7 @@ impl PotatoApp {
             self.tabs.active_mut()
         };
         target.selected_row = selected_row;
+        target.selected_col = selected_row.map(|_| 0);
         target.results_h_scroll = 0;
         target.results = results;
         target.status = status;
@@ -893,9 +896,24 @@ impl PotatoApp {
             moved = true;
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
             tab.results_h_scroll = tab.results_h_scroll.saturating_sub(1);
+            if let Some(col) = tab.selected_col.as_mut() {
+                *col = col.saturating_sub(1);
+            }
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
             let max_col = tab.results.headers.len().saturating_sub(1);
             tab.results_h_scroll = (tab.results_h_scroll + 1).min(max_col);
+            tab.selected_col = Some(tab.selected_col.map_or(0, |c| (c + 1).min(max_col)));
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::C))
+            && let Some(row_idx) = tab.selected_row
+        {
+            let text = tab
+                .selected_col
+                .and_then(|c| tab.results.row(row_idx).and_then(|r| r.get(c)).cloned())
+                .or_else(|| format_row_csv(&tab.results, row_idx));
+            if let Some(val) = text {
+                ctx.copy_text(val);
+                self.set_toast("Copied to clipboard".to_string(), false);
+            }
         }
 
         if moved {
@@ -1603,6 +1621,14 @@ impl PotatoApp {
     }
 
     fn draw_results_table(&mut self, ui: &mut egui::Ui, p: Palette, row_count: usize) {
+        let table_name = self
+            .tabs
+            .active()
+            .results
+            .title
+            .clone()
+            .or_else(|| self.tables.get(self.selected_table).cloned())
+            .unwrap_or_else(|| "table".to_string());
         let tab = self.tabs.active_mut();
         let h_skip = tab
             .results_h_scroll
@@ -1613,8 +1639,8 @@ impl PotatoApp {
         } else {
             None
         };
-        let (clicked_col, clicked_row) =
-            render_results_table(ui, tab, h_skip, scroll_row, p, row_count);
+        let (clicked_col, clicked_cell, copy_toast) =
+            render_results_table(ui, tab, &table_name, h_skip, scroll_row, p, row_count);
 
         if let Some(col) = clicked_col {
             let selected_raw = tab
@@ -1626,9 +1652,13 @@ impl PotatoApp {
                 self.pending.scroll_to_selected_row = tab.selected_row.is_some();
             }
             self.focus = Focus::Results;
-        } else if let Some(idx) = clicked_row {
-            tab.selected_row = Some(idx);
+        } else if let Some((row_idx, col_idx)) = clicked_cell {
+            tab.selected_row = Some(row_idx);
+            tab.selected_col = Some(col_idx);
             self.focus = Focus::Results;
+        }
+        if let Some(msg) = copy_toast {
+            self.set_toast(msg, false);
         }
     }
 
@@ -1838,6 +1868,7 @@ impl PotatoApp {
                             ("⌘⇧W / Ctrl+⇧W", "Close query tab"),
                             ("⌘[ / ⌘]", "Previous / next tab"),
                             ("⌘S / Ctrl+S", "Export results"),
+                            ("⌘C / Ctrl+C", "Copy selected cell / row"),
                             ("⌘L / Ctrl+L", "Clear results"),
                             ("F1 / ?", "Toggle help"),
                             ("⌘Q / Ctrl+Q", "Quit"),
@@ -2294,20 +2325,30 @@ fn draw_s3_fields(ui: &mut egui::Ui, dialog: &mut OpenDbDialog, p: Palette) {
         });
 }
 
+struct TableInteraction {
+    clicked_col: Option<usize>,
+    clicked_cell: Option<(usize, usize)>,
+    copy_toast: Option<String>,
+}
+
 fn render_results_table(
     ui: &mut egui::Ui,
     tab: &crate::tabs::QueryTab,
+    table_name: &str,
     h_skip: usize,
     scroll_row: Option<usize>,
     p: Palette,
     row_count: usize,
-) -> (Option<usize>, Option<usize>) {
+) -> (Option<usize>, Option<(usize, usize)>, Option<String>) {
     let visible_headers = &tab.results.headers[h_skip..];
     let visible_widths = &tab.results.column_char_widths[h_skip..];
     let visible_numeric = &tab.results.numeric_columns[h_skip..];
     let active_sort = tab.results.sort();
-    let mut clicked_col = None;
-    let mut clicked_row = None;
+    let mut act = TableInteraction {
+        clicked_col: None,
+        clicked_cell: None,
+        copy_toast: None,
+    };
 
     ScrollArea::horizontal()
         .id_salt("results_h_scroll")
@@ -2344,59 +2385,147 @@ fn render_results_table(
                         let (_, header_resp) = header.col(|ui| {
                             draw_header_cell(ui, col_name, col_type, is_num, sort_dir, p);
                         });
-                        let tooltip = header_tooltip(col_name, col_type, sort_dir);
-                        if header_resp
+                        let resp = header_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(tooltip)
-                            .clicked()
-                        {
-                            clicked_col = Some(abs_col);
+                            .on_hover_text(header_tooltip(col_name, col_type, sort_dir));
+                        if resp.clicked() {
+                            act.clicked_col = Some(abs_col);
                         }
+                        resp.context_menu(|ui| {
+                            draw_header_context_menu(ui, col_name, abs_col, &mut act);
+                        });
                     }
                 })
                 .body(|body| {
                     body.rows(ROW_HEIGHT, row_count, |mut row| {
-                        let row_idx = row.index();
-                        let is_selected = tab.selected_row == Some(row_idx);
-                        if let Some(data_row) = tab.results.row(row_idx) {
-                            for (col_idx, val) in data_row.iter().skip(h_skip).enumerate() {
-                                let is_num = visible_numeric.get(col_idx).copied().unwrap_or(false);
-                                let (_, cell_resp) = row.col(|ui| {
-                                    let rect = ui.max_rect();
-                                    if is_selected {
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            CornerRadius::ZERO,
-                                            p.surface0,
-                                        );
-                                    }
-                                    ui.painter().hline(
-                                        rect.x_range(),
-                                        rect.bottom(),
-                                        Stroke::new(1.0, p.border.gamma_multiply(0.7)),
-                                    );
-                                    let layout = if is_num {
-                                        Layout::right_to_left(Align::Center)
-                                    } else {
-                                        Layout::left_to_right(Align::Center)
-                                    };
-                                    ui.with_layout(layout, |ui| {
-                                        ui.add_space(12.0);
-                                        let abs_col = h_skip + col_idx;
-                                        let kind = tab.results.cell_kind_at(row_idx, abs_col, val);
-                                        draw_cell(ui, val, kind, p);
-                                    });
-                                });
-                                if cell_resp.clicked() {
-                                    clicked_row = Some(row_idx);
-                                }
-                            }
-                        }
+                        render_result_row(
+                            &mut row,
+                            tab,
+                            table_name,
+                            h_skip,
+                            visible_numeric,
+                            p,
+                            &mut act,
+                        );
                     });
                 });
         });
 
-    (clicked_col, clicked_row)
+    (act.clicked_col, act.clicked_cell, act.copy_toast)
+}
+
+fn render_result_row(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    tab: &crate::tabs::QueryTab,
+    table_name: &str,
+    h_skip: usize,
+    visible_numeric: &[bool],
+    p: Palette,
+    act: &mut TableInteraction,
+) {
+    let row_idx = row.index();
+    let is_selected = tab.selected_row == Some(row_idx);
+    let Some(data_row) = tab.results.row(row_idx) else {
+        return;
+    };
+    for (col_idx, val) in data_row.iter().skip(h_skip).enumerate() {
+        let abs_col = h_skip + col_idx;
+        let is_num = visible_numeric.get(col_idx).copied().unwrap_or(false);
+        let is_active_cell = is_selected && tab.selected_col == Some(abs_col);
+        let (_, cell_resp) = row.col(|ui| {
+            let rect = ui.max_rect();
+            if is_selected {
+                let bg = if is_active_cell {
+                    p.surface1
+                } else {
+                    p.surface0
+                };
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+            }
+            ui.painter().hline(
+                rect.x_range(),
+                rect.bottom(),
+                Stroke::new(1.0, p.border.gamma_multiply(0.7)),
+            );
+            let layout = if is_num {
+                Layout::right_to_left(Align::Center)
+            } else {
+                Layout::left_to_right(Align::Center)
+            };
+            ui.with_layout(layout, |ui| {
+                ui.add_space(12.0);
+                let kind = tab.results.cell_kind_at(row_idx, abs_col, val);
+                draw_cell(ui, val, kind, p);
+            });
+        });
+        if cell_resp.clicked() {
+            act.clicked_cell = Some((row_idx, abs_col));
+        }
+        cell_resp.context_menu(|ui| {
+            if let Some(msg) =
+                draw_cell_context_menu(ui, &tab.results, row_idx, abs_col, val, table_name)
+            {
+                act.copy_toast = Some(msg);
+                ui.close();
+            }
+        });
+    }
+}
+
+fn draw_header_context_menu(
+    ui: &mut egui::Ui,
+    col_name: &str,
+    abs_col: usize,
+    act: &mut TableInteraction,
+) {
+    if ui.button("Copy column name").clicked() {
+        ui.ctx().copy_text(col_name.to_string());
+        act.copy_toast = Some(format!("Copied column {col_name}"));
+        ui.close();
+    }
+    if ui.button("Toggle sort").clicked() {
+        act.clicked_col = Some(abs_col);
+        ui.close();
+    }
+}
+
+fn draw_cell_context_menu(
+    ui: &mut egui::Ui,
+    results: &QueryResults,
+    row_idx: usize,
+    col_idx: usize,
+    value: &str,
+    table_name: &str,
+) -> Option<String> {
+    if ui.button("Copy cell").clicked() {
+        ui.ctx().copy_text(value.to_string());
+        return Some("Copied cell".to_string());
+    }
+    if ui.button("Copy row as CSV").clicked()
+        && let Some(csv) = format_row_csv(results, row_idx)
+    {
+        ui.ctx().copy_text(csv);
+        return Some("Copied row as CSV".to_string());
+    }
+    if ui.button("Copy row as JSON").clicked()
+        && let Some(json) = format_row_json(results, row_idx)
+    {
+        ui.ctx().copy_text(json);
+        return Some("Copied row as JSON".to_string());
+    }
+    if ui.button("Copy row as SQL INSERT").clicked()
+        && let Some(sql) = format_row_sql(results, row_idx, table_name)
+    {
+        ui.ctx().copy_text(sql);
+        return Some("Copied row as SQL INSERT".to_string());
+    }
+    if let Some(col_name) = results.headers.get(col_idx)
+        && ui.button("Copy column name").clicked()
+    {
+        ui.ctx().copy_text(col_name.clone());
+        return Some(format!("Copied column {col_name}"));
+    }
+    None
 }
 
 fn header_tooltip(

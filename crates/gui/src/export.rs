@@ -156,6 +156,49 @@ fn escape_csv_field(field: &str) -> String {
     }
 }
 
+/// Formats a single display row as RFC 4180 CSV (without header or trailing newline).
+#[must_use]
+pub fn format_row_csv(results: &QueryResults, display_row: usize) -> Option<String> {
+    let row = results.row(display_row)?;
+    Some(
+        row.iter()
+            .map(|c| escape_csv_field(c))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// Formats a single display row as a pretty-printed typed JSON object.
+#[must_use]
+pub fn format_row_json(results: &QueryResults, display_row: usize) -> Option<String> {
+    let row = results.row(display_row)?;
+    let mut map = serde_json::Map::with_capacity(results.headers.len());
+    for (col_idx, (header, value)) in results.headers.iter().zip(row.iter()).enumerate() {
+        map.insert(
+            header.clone(),
+            cell_to_json(results, display_row, col_idx, value),
+        );
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(map)).ok()
+}
+
+/// Formats a single display row as a SQL `INSERT INTO` statement targeting `table`.
+#[must_use]
+pub fn format_row_sql(results: &QueryResults, display_row: usize, table: &str) -> Option<String> {
+    let row = results.row(display_row)?;
+    let escaped_table = table.replace('"', "\"\"");
+    let cols = results.headers.join(", ");
+    let vals: Vec<String> = row
+        .iter()
+        .enumerate()
+        .map(|(col_idx, v)| format_sql_value(results, display_row, col_idx, v))
+        .collect();
+    Some(format!(
+        "INSERT INTO \"{escaped_table}\" ({cols}) VALUES ({});",
+        vals.join(", ")
+    ))
+}
+
 /// Formats `results` as a pretty-printed JSON array of typed objects.
 #[must_use]
 pub fn export_json(results: &QueryResults) -> String {
@@ -381,5 +424,23 @@ mod tests {
             std::fs::metadata(&parquet_path).expect("metadata").len() > 0,
             "parquet file should be non-empty"
         );
+    }
+
+    #[test]
+    fn row_formatters_produce_valid_csv_json_and_sql() {
+        let results = sample_results();
+        assert_eq!(
+            format_row_csv(&results, 0).as_deref(),
+            Some("1,O'Brien,\"a, \"\"b\"\"\nc\"")
+        );
+        let json = format_row_json(&results, 1).expect("row json");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed["id"], 2);
+        assert_eq!(parsed["name"], "NULL");
+        assert_eq!(
+            format_row_sql(&results, 1, "items").as_deref(),
+            Some("INSERT INTO \"items\" (id, name, note) VALUES ('2', NULL, 'plain');")
+        );
+        assert!(format_row_csv(&results, 99).is_none());
     }
 }
