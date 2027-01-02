@@ -25,6 +25,12 @@ pub struct QueryTab {
     pub results_h_scroll: usize,
     /// Client-side substring filter applied to `results`.
     pub results_filter: String,
+    /// Table name when this tab is displaying a paginated table preview.
+    pub preview_table: Option<String>,
+    /// Zero-based page index for the active table preview.
+    pub preview_page: usize,
+    /// True when a subsequent page is available for the active table preview.
+    pub has_more_rows: bool,
     /// Short status text for the last operation in this tab.
     pub status: String,
     /// Formatted elapsed duration or timing string for the last query in this tab.
@@ -46,6 +52,9 @@ impl QueryTab {
             selected_col: None,
             results_h_scroll: 0,
             results_filter: String::new(),
+            preview_table: None,
+            preview_page: 0,
+            has_more_rows: false,
             status: String::new(),
             elapsed: String::new(),
         }
@@ -58,6 +67,9 @@ impl QueryTab {
         self.selected_col = None;
         self.results_h_scroll = 0;
         self.results_filter.clear();
+        self.preview_table = None;
+        self.preview_page = 0;
+        self.has_more_rows = false;
         self.status.clear();
         self.elapsed.clear();
     }

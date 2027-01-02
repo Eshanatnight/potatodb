@@ -356,6 +356,7 @@ impl PotatoApp {
                     toast,
                     tables,
                     clear_schema_cache,
+                    preview_context,
                 } => {
                     self.handle_query_finished(
                         tab_id,
@@ -365,6 +366,7 @@ impl PotatoApp {
                         toast,
                         tables,
                         clear_schema_cache,
+                        preview_context,
                     );
                 }
                 DbEvent::SchemaLoaded {
@@ -432,6 +434,7 @@ impl PotatoApp {
         toast: Option<String>,
         tables: Option<Vec<String>>,
         clear_schema_cache: bool,
+        preview_context: Option<(String, usize, bool)>,
     ) {
         self.busy = false;
         let is_active = tab_id.is_none() || tab_id == Some(self.tabs.active().id);
@@ -445,6 +448,15 @@ impl PotatoApp {
         target.selected_col = selected_row.map(|_| 0);
         target.results_h_scroll = 0;
         target.results_filter.clear();
+        if let Some((table_name, page, has_more)) = preview_context {
+            target.preview_table = Some(table_name);
+            target.preview_page = page;
+            target.has_more_rows = has_more;
+        } else {
+            target.preview_table = None;
+            target.preview_page = 0;
+            target.has_more_rows = false;
+        }
         target.results = results;
         target.status = status;
         target.elapsed = elapsed;
@@ -525,16 +537,22 @@ impl PotatoApp {
 
     fn preview_selected_table(&mut self) {
         if let Some(name) = self.tables.get(self.selected_table).cloned() {
-            self.busy = true;
-            let tab_id = self.tabs.active().id;
-            self.tabs.active_mut().status = "Loading…".to_string();
-            let limit = self.settings.get().preview_limit;
-            self.worker.send(DbCommand::PreviewTable {
-                name,
-                limit,
-                tab_id: Some(tab_id),
-            });
+            self.preview_table_page(name, 0);
         }
+    }
+
+    fn preview_table_page(&mut self, name: String, page: usize) {
+        self.busy = true;
+        let tab_id = self.tabs.active().id;
+        self.tabs.active_mut().status = "Loading…".to_string();
+        let limit = self.settings.get().preview_limit;
+        let offset = page.saturating_mul(limit);
+        self.worker.send(DbCommand::PreviewTable {
+            name,
+            limit,
+            offset,
+            tab_id: Some(tab_id),
+        });
     }
 
     fn describe_selected_table(&mut self) {
@@ -1692,61 +1710,8 @@ impl PotatoApp {
             .inner_margin(Margin::symmetric(0, 0));
 
         let resp = CentralPanel::default().frame(frame).show(ui, |ui| {
-            let total_rows = self.tabs.active().results.unfiltered_row_count();
             let row_count = self.tabs.active().results.row_count();
-            let has_data = self.tabs.active().results.has_tabular_data();
-
-            // Subtle header row (`users · 4 rows` + filter box + Inspect/Export buttons).
-            let mut open_inspector = false;
-            let mut open_export = false;
-            Frame::NONE
-                .fill(p.base)
-                .inner_margin(Margin::symmetric(16, 10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let name = self
-                            .tabs
-                            .active()
-                            .results
-                            .title
-                            .as_deref()
-                            .unwrap_or("Results");
-                        ui.label(RichText::new(name).color(p.text).strong().size(13.5));
-                        if total_rows > 0 {
-                            let label = if row_count == total_rows {
-                                format!("·  {row_count} rows")
-                            } else {
-                                format!("·  {row_count} / {total_rows} rows")
-                            };
-                            ui.label(RichText::new(label).color(p.subtext0).size(12.5));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_button(ui, "Export", p.subtext0, 12.0)
-                                .on_hover_text("Export results (Ctrl/Cmd+S)")
-                                .clicked()
-                            {
-                                open_export = true;
-                            }
-                            if has_data
-                                && self.tabs.active().selected_row.is_some()
-                                && ghost_button(ui, "Inspect", p.subtext0, 12.0)
-                                    .on_hover_text("Inspect selected row (double-click any cell)")
-                                    .clicked()
-                            {
-                                open_inspector = true;
-                            }
-                            if has_data {
-                                self.draw_results_filter_box(ui, p);
-                            }
-                        });
-                    });
-                });
-            if open_export {
-                self.open_export_modal(None);
-            }
-            if open_inspector {
-                self.modal = ModalKind::RowInspector;
-            }
+            self.draw_results_header(ui, p);
 
             let h_rect = ui.available_rect_before_wrap();
             ui.painter()
@@ -1789,6 +1754,102 @@ impl PotatoApp {
 
         if resp.response.clicked() {
             self.focus = Focus::Results;
+        }
+    }
+
+    fn draw_results_header(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let total_rows = self.tabs.active().results.unfiltered_row_count();
+        let row_count = self.tabs.active().results.row_count();
+        let has_data = self.tabs.active().results.has_tabular_data();
+        let mut open_inspector = false;
+        let mut open_export = false;
+        let mut paginate_to: Option<(String, usize)> = None;
+
+        Frame::NONE
+            .fill(p.base)
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let name = self
+                        .tabs
+                        .active()
+                        .results
+                        .title
+                        .as_deref()
+                        .unwrap_or("Results");
+                    ui.label(RichText::new(name).color(p.text).strong().size(13.5));
+                    if total_rows > 0 {
+                        let suffix = if self.tabs.active().results.truncated
+                            && self.tabs.active().preview_table.is_none()
+                        {
+                            " (capped)"
+                        } else {
+                            ""
+                        };
+                        let label = if row_count == total_rows {
+                            format!("·  {row_count} rows{suffix}")
+                        } else {
+                            format!("·  {row_count} / {total_rows} rows{suffix}")
+                        };
+                        ui.label(RichText::new(label).color(p.subtext0).size(12.5));
+                    }
+                    if let Some(tbl) = self.tabs.active().preview_table.clone() {
+                        let page = self.tabs.active().preview_page;
+                        let has_more = self.tabs.active().has_more_rows;
+                        if page > 0 || has_more {
+                            ui.add_space(6.0);
+                            if page > 0
+                                && ghost_button(ui, "‹ Prev", p.subtext1, 11.5)
+                                    .on_hover_text("Previous page")
+                                    .clicked()
+                            {
+                                paginate_to = Some((tbl.clone(), page - 1));
+                            }
+                            ui.label(
+                                RichText::new(format!("Page {}", page + 1))
+                                    .color(p.overlay0)
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            if has_more
+                                && ghost_button(ui, "Next ›", p.subtext1, 11.5)
+                                    .on_hover_text("Next page")
+                                    .clicked()
+                            {
+                                paginate_to = Some((tbl, page + 1));
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ghost_button(ui, "Export", p.subtext0, 12.0)
+                            .on_hover_text("Export results (Ctrl/Cmd+S)")
+                            .clicked()
+                        {
+                            open_export = true;
+                        }
+                        if has_data
+                            && self.tabs.active().selected_row.is_some()
+                            && ghost_button(ui, "Inspect", p.subtext0, 12.0)
+                                .on_hover_text("Inspect selected row (double-click any cell)")
+                                .clicked()
+                        {
+                            open_inspector = true;
+                        }
+                        if has_data {
+                            self.draw_results_filter_box(ui, p);
+                        }
+                    });
+                });
+            });
+
+        if let Some((tbl, next_page)) = paginate_to {
+            self.preview_table_page(tbl, next_page);
+        }
+        if open_export {
+            self.open_export_modal(None);
+        }
+        if open_inspector {
+            self.modal = ModalKind::RowInspector;
         }
     }
 

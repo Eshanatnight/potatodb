@@ -122,6 +122,8 @@ pub struct QueryResults {
     /// Case-insensitive substring filter applied across all cells in a row.
     filter_text: String,
     sort: Option<ColumnSort>,
+    /// True when the query stream was truncated at the display row cap or more pages exist.
+    pub truncated: bool,
     pub message: Option<String>,
     pub is_error: bool,
 }
@@ -162,6 +164,7 @@ impl QueryResults {
                 row_order: Vec::new(),
                 filter_text: String::new(),
                 sort: None,
+                truncated: false,
                 message: None,
                 is_error: false,
             };
@@ -228,6 +231,7 @@ impl QueryResults {
             row_order: Vec::new(),
             filter_text: String::new(),
             sort: None,
+            truncated: false,
             message: None,
             is_error: false,
         }
@@ -237,6 +241,13 @@ impl QueryResults {
     #[must_use]
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
+        self
+    }
+
+    /// Marks whether additional rows were withheld past the display/page cap.
+    #[must_use]
+    pub const fn with_truncated(mut self, truncated: bool) -> Self {
+        self.truncated = truncated;
         self
     }
 
@@ -280,6 +291,7 @@ impl QueryResults {
             row_order: Vec::new(),
             filter_text: String::new(),
             sort: None,
+            truncated: false,
             message: None,
             is_error: false,
         }
@@ -301,6 +313,7 @@ impl QueryResults {
             row_order: Vec::new(),
             filter_text: String::new(),
             sort: None,
+            truncated: false,
             message: Some(msg),
             is_error: false,
         }
@@ -322,6 +335,7 @@ impl QueryResults {
             row_order: Vec::new(),
             filter_text: String::new(),
             sort: None,
+            truncated: false,
             message: Some(format!("ERROR: {err}")),
             is_error: true,
         }
