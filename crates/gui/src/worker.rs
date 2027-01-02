@@ -126,7 +126,7 @@ impl WorkerState {
                 config,
                 preview_limit,
             } => self.open_database(config, preview_limit).await,
-            DbCommand::Execute { sql, tab_id } => self.execute_sql(&sql, true, tab_id).await,
+            DbCommand::Execute { sql, tab_id } => self.execute_sql(&sql, true, tab_id, None).await,
             DbCommand::PreviewTable {
                 name,
                 limit,
@@ -170,7 +170,8 @@ impl WorkerState {
         self.load_schema(name).await;
         let escaped = name.replace('"', "\"\"");
         let sql = format!("SELECT * FROM \"{escaped}\" LIMIT {}", limit.max(1));
-        self.execute_sql(&sql, false, tab_id).await;
+        self.execute_sql(&sql, false, tab_id, Some(name.to_string()))
+            .await;
     }
 
     async fn load_schema(&mut self, table_name: &str) {
@@ -199,18 +200,25 @@ impl WorkerState {
         });
     }
 
-    async fn execute_sql(&mut self, sql: &str, refresh_tables: bool, tab_id: Option<usize>) {
+    async fn execute_sql(
+        &mut self,
+        sql: &str,
+        refresh_tables: bool,
+        tab_id: Option<usize>,
+        title_override: Option<String>,
+    ) {
         let start = Instant::now();
         let Some(db) = self.db.as_mut() else {
             self.emit_no_db_error(start, tab_id);
             return;
         };
 
+        let result_title = title_override.unwrap_or_else(|| derive_result_title(sql));
         let clear_schema_cache = is_schema_mutating_sql(sql);
         let (results, status, elapsed, toast) = match db.execute(sql).await {
             Ok(QueryResult::Records(batches)) => {
                 let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                let res = QueryResults::from_batches(&batches);
+                let res = QueryResults::from_batches(&batches).with_title(result_title);
                 let elapsed = format_timing(self.show_timing, db, start.elapsed());
                 (res, format!("{count} rows"), elapsed, None)
             }
@@ -345,6 +353,27 @@ async fn fetch_schema(db: &mut PotatoDB, table_name: &str) -> Option<Vec<(String
 fn is_schema_mutating_sql(sql: &str) -> bool {
     let first = sql.split_whitespace().next().map(str::to_ascii_uppercase);
     matches!(first.as_deref(), Some("CREATE" | "DROP" | "ALTER"))
+}
+
+fn derive_result_title(sql: &str) -> String {
+    let mut words = sql.split_whitespace();
+    let Some(first) = words.next() else {
+        return "Results".to_string();
+    };
+    let upper = first.to_ascii_uppercase();
+    match upper.as_str() {
+        "SELECT" | "WITH" => "Query Results".to_string(),
+        "EXPLAIN" => "EXPLAIN Plan".to_string(),
+        "DESCRIBE" | "DESC" => words.next().map_or_else(
+            || "Schema".to_string(),
+            |t| format!("DESCRIBE {}", t.trim_matches(';').trim_matches('"')),
+        ),
+        "SHOW" => words.next().map_or_else(
+            || "SHOW".to_string(),
+            |t| format!("SHOW {}", t.trim_matches(';')),
+        ),
+        _ => "Results".to_string(),
+    }
 }
 
 #[expect(
